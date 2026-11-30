@@ -200,6 +200,12 @@ class Settings(BaseSettings):
     # Extra hosts (comma-separated) whose images/fonts/stylesheets PDF
     # rendering may fetch; everything else except the company logo is blocked.
     pdf_allowed_asset_hosts: str = ""
+    # Keycloak admin client (app/keycloak_provision.py reads these names itself, from the environment or .env; they are declared here
+    # only because this Settings class rejects .env keys it does not know). Empty = not configured.
+    keycloak_issuer: str = ""
+    keycloak_admin_client_id: str = ""
+    keycloak_admin_client_secret: str = ""
+    keycloak_provision: str = "optional"
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8")
 

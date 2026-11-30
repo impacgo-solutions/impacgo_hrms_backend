@@ -33,7 +33,7 @@ from sqlalchemy import func, or_, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from .. import access_lifecycle, auth_state, crud, models, role_tiers, schemas, security, work_rules
+from .. import access_lifecycle, auth_state, crud, keycloak_sync, models, role_tiers, schemas, security, work_rules
 from .. import employee_validation as ev
 from ..database import get_db
 from ..deps import get_current_user
@@ -1298,7 +1298,7 @@ def change_my_password(payload: PasswordIn, db: Session = Depends(get_db),
     _set_password(db, current_user, current_user, payload.new_password)
 
 
-def _set_password(db: Session, actor: models.User, target: models.User, new_password: str) -> None:
+def _set_password(db: Session, actor: models.User, target: models.User, new_password: str, *, sync_keycloak: bool = False) -> None:
     """Same steps as HRMS Administration > reset password: new hash, every
     older session ends, audit log -- and the login cache is refreshed after
     commit so signing in with the new password works straight away."""
@@ -1306,6 +1306,14 @@ def _set_password(db: Session, actor: models.User, target: models.User, new_pass
     public_id = auth_state.public_user_id_for_core_user(db, target)
     auth_state.bump_token_version(db, public_id)
     crud.create_audit_log(db, actor.company_id, actor.id, "reset_password", "user", target.id)
+    if sync_keycloak:  # an ADMIN reset: Keycloak must follow, else nothing changes in either place (502)
+        try:
+            keycloak_sync.reset_password_or_raise(
+                (target.employee.work_email if target.employee else None) or target.email, new_password,
+                *keycloak_sync.split_name(target.full_name))
+        except HTTPException:
+            db.rollback()
+            raise
     db.commit()
     auth_state.invalidate(public_id)
 
@@ -1329,5 +1337,5 @@ def admin_reset_password(payload: ResetPasswordIn, db: Session = Depends(get_db)
         error = role_tiers.user_management_error(db, current_user, target)
         if error is not None:
             raise HTTPException(status_code=403, detail={"message": error, "code": "42501"})
-    _set_password(db, current_user, target, payload.new_password)
+    _set_password(db, current_user, target, payload.new_password, sync_keycloak=True)
     return True

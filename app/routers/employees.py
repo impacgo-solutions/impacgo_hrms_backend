@@ -603,7 +603,7 @@ def create_employee(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     try:
-        employee = crud.create_employee(db, company.id, payload)
+        employee = crud.create_employee(db, company.id, payload, sync_keycloak=True, actor_id=current_user.id)
         employee.created_by = current_user.id
         form_config.save_custom_values(db, company.id, "employee", employee.id, custom_values)
         if employment_type == "Contract":
@@ -625,6 +625,10 @@ def create_employee(
     except ev.EmployeeInputError as exc:
         db.rollback()
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except HTTPException:
+        # Keycloak refused/unreachable (502) or rejected the password (422): nothing is saved.
+        db.rollback()
+        raise
     except ValueError as exc:
         db.rollback()
         logger.warning(

@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from .. import auth_state, crud, models, role_tiers, schemas, security
+from .. import auth_state, crud, keycloak_sync, models, role_tiers, schemas, security
 from ..database import get_db, get_session_tenant_slug
 from ..deps import DEFAULT_LIST_LIMIT, require_permission
 
@@ -89,6 +89,14 @@ def reset_user_password(
     crud.create_audit_log(
         db, current_user.company_id, current_user.id, "reset_password", "user", user_id,
     )
+    # Keycloak must follow (temporary password). If it cannot, nothing changes in either place.
+    try:
+        keycloak_sync.reset_password_or_raise(
+            (user.employee.work_email if user.employee else None) or user.email, payload.new_password,
+            *keycloak_sync.split_name(user.full_name))
+    except HTTPException:
+        db.rollback()
+        raise
     db.commit()
 
 

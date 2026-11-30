@@ -4081,9 +4081,13 @@ def update_project_id_format(
 
 
 def create_employee(
-    db: Session, company_id: uuid.UUID, payload
+    db: Session, company_id: uuid.UUID, payload, *, sync_keycloak: bool = False, actor_id: uuid.UUID | None = None
 ) -> models.Employee:
-    """Concurrency-safe insert -- see generate_employee_code for how the
+    """sync_keycloak=True (the admin-facing create paths: POST /api/employees and the recruitment hire step) also creates the login in
+    Keycloak inside this transaction (app/keycloak_sync.py): Keycloak down -> HTTP 502 and the caller rolls back; seed scripts and
+    tenant provisioning leave it False and never call Keycloak.
+
+    Concurrency-safe insert -- see generate_employee_code for how the
     Employee Code itself is generated and protected against concurrent
     duplicates.
 
@@ -4301,6 +4305,15 @@ def create_employee(
         company_id=company_id,
         employee_id=employee.id,
     )
+    if sync_keycloak:
+        # Same login in Keycloak (+ the portal link rows) so the person can also sign in through the ERP portal. Raises HTTPException
+        # 502/422 on failure; the caller rolls the whole transaction back and a Keycloak user made here is removed again.
+        from . import keycloak_sync
+
+        keycloak_sync.provision_user(
+            db, email=work_email, first_name=payload.first_name or "", last_name=payload.last_name or "",
+            password=payload.password, user_id=user.id, role_id=role.id, tenant_slug=live_tenant_slug, actor_id=actor_id,
+        )
 
     if payload.qualification or payload.institute or payload.specialization or payload.year_of_passing:
         db.add(

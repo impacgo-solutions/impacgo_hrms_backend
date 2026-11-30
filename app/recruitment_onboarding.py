@@ -1626,8 +1626,11 @@ def create_employee(ctx: Ctx, p: models.Preboarding, data: dict) -> dict:
         except HTTPException as exc:
             raise EmployeeCreationFailed(422, str(exc.detail), code="validation") from exc
     try:
-        with ctx.db.begin_nested():
-            employee = crud.create_employee(ctx.db, ctx.company_id, payload)
+        from . import keycloak_sync
+
+        # undo_on_error: a failure inside the savepoint also deletes the Keycloak user created inside it.
+        with ctx.db.begin_nested(), keycloak_sync.undo_on_error(ctx.db):
+            employee = crud.create_employee(ctx.db, ctx.company_id, payload, sync_keycloak=True, actor_id=ctx.user.id)
             employee.created_by = ctx.user.id
             if crud.is_freelancer(employee):
                 # Freelancer hire: rate (with its history) from the joining date.
@@ -1649,6 +1652,9 @@ def create_employee(ctx: Ctx, p: models.Preboarding, data: dict) -> dict:
             crud.create_audit_log(ctx.db, ctx.company_id, ctx.user.id, "create", "employee", employee.id)
     except EmployeeInputError as exc:
         raise EmployeeCreationFailed(422, str(exc), code="validation") from exc
+    except HTTPException as exc:  # Keycloak: 502 "nothing was saved" / 422 password policy
+        raise EmployeeCreationFailed(exc.status_code, exc.detail if isinstance(exc.detail, str) else "Keycloak error",
+                                     code="keycloak") from exc
     except (ValueError, IntegrityError) as exc:
         msg = str(exc) if isinstance(exc, ValueError) else \
             "Could not create the employee -- the work email may already be in use. Please try again."

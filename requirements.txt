@@ -8,6 +8,8 @@ python-dotenv==1.0.1
 bcrypt==4.2.1
 PyJWT==2.10.1
 python-multipart==0.0.20
+# Keycloak admin API (app/keycloak_provision.py): users created here are created in Keycloak too.
+httpx==0.28.1
 reportlab==5.0.1
 pypdf==6.19.0
 playwright==1.63.0
