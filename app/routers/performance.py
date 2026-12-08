@@ -1,4 +1,7 @@
-from fastapi import APIRouter, Depends, HTTPException, Query
+import uuid
+from typing import Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy.orm import Session
 
 from .. import crud, form_config, models, schemas
@@ -26,6 +29,16 @@ _REVIEW_CYCLE_STATUS_DISPLAY = {
     "in_progress": "In Progress",
     "scheduled": "Scheduled",
 }
+
+
+def _set_next_cursor(response, limit, rows, key_of) -> None:
+    """Keyset paging (Perf Guide s2): a full page carries the next page's
+    cursor in X-Next-Cursor; no header = last page. Body stays a plain list.
+    `response` is None when a handler is called directly as a function."""
+    if isinstance(response, Response) and limit is not None and rows and len(rows) == limit:
+        last = rows[-1]
+        response.headers["X-Next-Cursor"] = crud.encode_cursor(key_of(last), last.id)
+        response.headers["Access-Control-Expose-Headers"] = "X-Next-Cursor"
 
 
 def _review_cycle_out(
@@ -66,9 +79,22 @@ def list_okrs(
     offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
+    cursor: str | None = None,
+    q: str | None = Query(default=None, max_length=200),
+    level: str | None = Query(default=None, max_length=20),
+    owner_employee_id: uuid.UUID | None = None,
+    status: Literal["not_started", "in_progress", "completed"] | None = None,
+    response: Response = None,
 ):
     company = db.get(models.Company, current_user.company_id)
-    okrs = crud.list_okrs(db, company.id, limit=limit, offset=offset)
+    try:
+        okrs = crud.list_okrs(
+            db, company.id, limit=limit, offset=offset, cursor=cursor,
+            search=q, level=level, owner_employee_id=owner_employee_id, status=status,
+        )
+    except crud.InvalidCursor as exc:
+        raise HTTPException(status_code=400, detail="Invalid pagination cursor") from exc
+    _set_next_cursor(response, limit, okrs, lambda o: "")
     custom = form_config.load_custom_values(db, company.id, "goal", [o.id for o in okrs])
     return [_okr_out(o, db, custom) for o in okrs]
 
@@ -160,9 +186,16 @@ def list_recognitions(
     offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
+    cursor: str | None = None,
+    response: Response = None,
 ):
     company = db.get(models.Company, current_user.company_id)
-    return crud.list_recognitions(db, company.id, limit=limit, offset=offset)
+    try:
+        rows = crud.list_recognitions(db, company.id, limit=limit, offset=offset, cursor=cursor)
+    except crud.InvalidCursor as exc:
+        raise HTTPException(status_code=400, detail="Invalid pagination cursor") from exc
+    _set_next_cursor(response, limit, rows, lambda r: r.given_on.isoformat())
+    return rows
 
 
 @router.post(
@@ -190,11 +223,22 @@ def list_skill_ratings(
     offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
+    # Only these employees' ratings (the Skill Matrix asks for the rows it
+    # shows). Narrows the L-30 visibility below, never widens it.
+    employee_id: list[uuid.UUID] | None = Query(default=None),
+    cursor: str | None = None,
+    response: Response = None,
 ):
     company = db.get(models.Company, current_user.company_id)
-    return crud.list_skill_ratings(
-        db, company.id, limit=limit, offset=offset, visible_ids=_skill_visible_ids(db, current_user)
-    )
+    try:
+        rows = crud.list_skill_ratings(
+            db, company.id, limit=limit, offset=offset, visible_ids=_skill_visible_ids(db, current_user),
+            employee_ids=employee_id if isinstance(employee_id, list) else None, cursor=cursor,
+        )
+    except crud.InvalidCursor as exc:
+        raise HTTPException(status_code=400, detail="Invalid pagination cursor") from exc
+    _set_next_cursor(response, limit, rows, lambda r: "")
+    return rows
 
 
 def _skill_visible_ids(db: Session, user: models.User) -> set | None:

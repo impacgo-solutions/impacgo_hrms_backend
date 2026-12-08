@@ -30,7 +30,7 @@ import uuid
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
-from . import auth_state, crud, models, ws_manager
+from . import auth_state, crud, keycloak_sync, models, ws_manager
 
 logger = logging.getLogger(__name__)
 
@@ -91,6 +91,11 @@ def access_denied_detail(db: Session, employee: models.Employee | None) -> str |
     return None
 
 
+def _login_email(employee: models.Employee, core_user: models.User) -> str | None:
+    """The address the Keycloak user was created with (the work e-mail)."""
+    return employee.work_email or core_user.email
+
+
 def sync_login_access(db: Session, employee: models.Employee) -> str | None:
     """Brings the employee's login in line with their status. Returns
     'deactivated', 'reactivated' or None (nothing to change / no login).
@@ -112,18 +117,21 @@ def sync_login_access(db: Session, employee: models.Employee) -> str | None:
         db.flush()
         auth_state.invalidate(public_user_id)
         ws_manager.queue_close(db, core_user.id)
+        keycloak_sync.queue_enabled(db, _login_email(employee, core_user), False)  # best effort, after the commit
         return "deactivated"
     changed = core_user.status != "active"
     core_user.status = "active"
     if public_user_id is not None:
         changed = bool(
             db.execute(
-                text("UPDATE public.users SET is_active = true WHERE id = :id AND is_active IS NOT TRUE"),
+                text("UPDATE public.users SET is_active = true WHERE id = :id AND is_active IS NOT TRUE AND deleted_at IS NULL"),
                 {"id": public_user_id},
             ).rowcount
         ) or changed
     db.flush()
     auth_state.invalidate(public_user_id)
+    if changed:
+        keycloak_sync.queue_enabled(db, _login_email(employee, core_user), True)  # best effort, after the commit
     return "reactivated" if changed else None
 
 

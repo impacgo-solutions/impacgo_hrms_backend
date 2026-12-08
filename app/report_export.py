@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import datetime
 import inspect
+import re
 import typing
 
 from fastapi import HTTPException
@@ -50,10 +51,16 @@ def _is_list_hint(hint) -> bool:
 
 
 def _call_handler(fn, db: Session, user: models.User, params: dict[str, str]):
-    """Calls a FastAPI GET handler directly: query params are parsed with the
+    """Calls a FastAPI GET handler directly (see _handler_kwargs)."""
+    return fn(**_handler_kwargs(fn, db, user, params))
+
+
+def _handler_kwargs(fn, db: Session, user: models.User, params: dict[str, str]) -> dict:
+    """The arguments FastAPI would pass [fn]: query params are parsed with the
     handler's own annotations (bad value -> 422), dependencies the reports
-    use are resolved for [user]. A multi-value filter (e.g. employee_id,
-    manager_id) arrives comma-separated; a single id is a one-item list."""
+    use are resolved for [user] (so the access gate runs here). A
+    multi-value filter (e.g. employee_id, manager_id) arrives
+    comma-separated; a single id is a one-item list."""
     from . import deps
 
     hints = typing.get_type_hints(fn)
@@ -97,7 +104,7 @@ def _call_handler(fn, db: Session, user: models.User, params: dict[str, str]):
 
                 if not re.match(pattern, str(raw)):
                     raise HTTPException(status_code=422, detail=f"Invalid report parameter: {name}")
-    return fn(**kwargs)
+    return kwargs
 
 
 # ── formatting for the three JSON (non-ReportOut) reports ───────────────────
@@ -237,31 +244,128 @@ def build_report_data(
         if report_type == "compliance":
             from .routers import compliance as compliance_router
 
+            # The export carries every row up to EXPORT_ROW_LIMIT (the
+            # screen shows the newest SCREEN_ROW_LIMIT).
+            export_params = {**params, "row_limit": str(compliance_router.EXPORT_ROW_LIMIT)}
             columns, rows, summary = _compliance(
-                _call_handler(compliance_router.compliance_report, db, user, params), f)
+                _call_handler(compliance_router.compliance_report, db, user, export_params), f)
         elif report_type == "overtime":
             from .routers import overtime_settings
 
+            export_params = {**params, "row_limit": str(overtime_settings.REPORT_EXPORT_ROW_LIMIT)}
             columns, rows, summary = _overtime(
-                _call_handler(overtime_settings.overtime_report, db, user, params), f)
+                _call_handler(overtime_settings.overtime_report, db, user, export_params), f)
         elif report_type == "leave-withdrawals":
             from .routers import leave_withdrawals
 
+            export_params = {**params, "row_limit": str(leave_withdrawals.REPORT_EXPORT_ROW_LIMIT)}
             columns, rows, summary = _leave_withdrawals(
-                _call_handler(leave_withdrawals.leave_withdrawal_report, db, user, params), f)
+                _call_handler(leave_withdrawals.leave_withdrawal_report, db, user, export_params), f)
         else:
             raise HTTPException(status_code=422, detail="Unknown report type.")
-    if drill_down is not None:
-        column, value = drill_down
-        if column in columns:  # same as the screen: unknown column = no drill-down
-            idx = columns.index(column)
-            rows = [r for r in rows if idx < len(r) and r[idx] == value]
+    keep = _drill_filter(columns, drill_down)
+    if keep is not None:
+        rows = [r for r in rows if keep(r)]
     return {
         "columns": columns,
         "rows": rows,
         "summary": [{"label": k, "value": str(v)} for k, v in summary.items()],
         "charts": charts,
     }
+
+
+def _drill_filter(columns: list[str], drill_down: tuple[str, str] | None):
+    """Row predicate for a chart drill-down (column + exact value), or None.
+    Same as the screen: an unknown column = no drill-down."""
+    if drill_down is None:
+        return None
+    column, value = drill_down
+    if column not in columns:
+        return None
+    idx = columns.index(column)
+    return lambda r: idx < len(r) and r[idx] == value
+
+
+# Reports whose export is NOT read from the DB in batches: their rows come
+# from another module's typed handler (compliance / overtime / leave
+# withdrawals) that already caps the export at its *_EXPORT_ROW_LIMIT
+# (50,000) and computes its totals from the same rows. They stay on the
+# in-memory path (build_report_data) and are only written in batches.
+IN_MEMORY_REPORT_TYPES = JSON_REPORT_TYPES
+
+
+def iter_report_batches(
+    db: Session, user: models.User, report_type: str, params: dict[str, str],
+    drill_down: tuple[str, str] | None = None, batch_rows: int = 5000,
+):
+    """(columns, iterator of row batches) for a background export: the
+    same rows, in the same order, formatted by the same code as
+    build_report_data (the screen / PDF / synchronous CSV), but read from
+    the DB [batch_rows] at a time (ReportSource.iter_batches: a server-side
+    cursor on the report's own query), so a large export never holds the
+    whole result. Access checks / parameter validation run before this
+    returns; the iterator must be consumed inside [db]'s transaction."""
+    params = {k: str(v) for k, v in (params or {}).items() if v is not None}
+    rh.check_date_range(_date(params.get("from_date")), _date(params.get("to_date")))
+    if report_type in _REPORT_OUT_TYPES:
+        from .routers import reports as reports_router
+
+        name = _REPORT_OUT_TYPES[report_type]
+        kwargs = _handler_kwargs(getattr(reports_router, name), db, user, params)
+        source_fn = reports_router.REPORT_SOURCES[name]
+        accepted = inspect.signature(source_fn).parameters
+        source = source_fn(**{k: v for k, v in kwargs.items() if k in accepted})
+        columns = list(source.columns)
+        batches = source.iter_batches(db, batch_rows)
+    elif report_type in IN_MEMORY_REPORT_TYPES:
+        data = build_report_data(db, user, report_type, params, drill_down)
+        rows = data["rows"]
+        return data["columns"], (rows[i:i + batch_rows] for i in range(0, len(rows), batch_rows))
+    else:
+        raise HTTPException(status_code=422, detail="Unknown report type.")
+    keep = _drill_filter(columns, drill_down)
+    if keep is None:
+        return columns, batches
+    return columns, ([r for r in batch if keep(r)] for batch in batches)
+
+
+# ── Excel (.xlsx) output ────────────────────────────────────────────────────
+
+XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
+def write_xlsx(fileobj, columns: list[str], rows, sheet_title: str = "Report") -> None:
+    """Writes the report as a one-sheet workbook with openpyxl's write-only
+    (streaming) writer: rows go to a temp file as they arrive, so memory
+    stays flat however many rows there are. Same columns and cell values
+    as the CSV (every cell is the report's display text); a value that
+    looks like a formula is stored as text, never evaluated. [rows] may be
+    any iterable (e.g. a generator over export batches)."""
+    from openpyxl import Workbook
+    from openpyxl.cell import WriteOnlyCell
+    from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+    from openpyxl.styles import Font
+
+    wb = Workbook(write_only=True)
+    title = re.sub(r"[\[\]:*?/\\]", " ", sheet_title or "Report").strip()[:31] or "Report"
+    ws = wb.create_sheet(title=title)
+    ws.freeze_panes = "A2"
+    bold = Font(bold=True)
+
+    def cell(value, header: bool = False):
+        # Excel's cell limit is 32,767 characters; control characters are
+        # not allowed in the XML.
+        text = ILLEGAL_CHARACTERS_RE.sub("", "" if value is None else str(value))[:32767]
+        c = WriteOnlyCell(ws, value=text)
+        c.data_type = "s"  # literal text, even "=..." (no formula injection)
+        if header:
+            c.font = bold
+        return c
+
+    ws.append([cell(c, header=True) for c in columns])
+    for row in rows:
+        ws.append([cell(v) for v in row])
+    wb.save(fileobj)
 
 
 def _date(v: str | None) -> datetime.date | None:

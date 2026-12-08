@@ -1,5 +1,7 @@
 import base64
 import calendar
+import contextlib
+import contextvars
 import datetime
 import json
 import logging
@@ -9,14 +11,15 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from decimal import Decimal
 
-from sqlalchemy import and_, create_engine, delete, event, func, literal, or_, select, update
+from sqlalchemy import and_, create_engine, delete, event, func, literal, or_, select, tuple_, update
 from sqlalchemy import column as sa_column, table as sa_table
 from sqlalchemy import Float as sa_Float, Time as sa_Time, case as sa_case, cast as sa_cast
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.orm import Session, aliased, joinedload, load_only, selectinload, sessionmaker
 
-from . import database, email_service, models, notification_settings, schemas, security, ws_manager
+from . import database, email_service, keycloak_sync, models, notification_settings, schemas, security, ws_manager
+from . import soft_delete  # noqa: F401 -- registers the deleted_at read filter on every Session
 from . import request_numbers  # noqa: F401 -- numbers new travel requests on save
 from .config import settings
 from .designation_seed_data import BAND_NUMBERS, DESIGNATION_BANDS, SEED_TITLE_ORDER
@@ -125,6 +128,14 @@ def update_employee_profile(db: Session, employee: models.Employee, updates: dic
     for field, value in updates.items():
         setattr(employee, field, value)
     db.flush()
+    if "bank_account_no" in updates or "bank_ifsc" in updates:
+        # Bank details now on file: free any automatic "no bank account" payroll hold.
+        from . import payroll_workspace
+        try:
+            with db.begin_nested():
+                payroll_workspace.release_resolved_bank_holds(db, employee)
+        except Exception:  # noqa: BLE001 -- never block saving the profile
+            pass
     return employee
 
 
@@ -479,15 +490,37 @@ def upsert_hierarchy_role_bindings(
 
 
 def list_users(
-    db: Session, company_id: uuid.UUID, limit: int | None = None, offset: int = 0
+    db: Session, company_id: uuid.UUID, limit: int | None = None, offset: int = 0,
+    search: str | None = None, role: str | None = None, active: bool | None = None,
 ) -> list[models.User]:
-    """Backs Administration > User Roles' user picker."""
+    """Backs Administration > User Roles' user picker. Optional filters (all
+    ANDed onto the company scope): search = email / employee name contains,
+    role = holds a role with that name (case-insensitive), active = status
+    'active' (True) or anything else (False)."""
     q = (
         select(models.User)
         .options(selectinload(models.User.employee))
         .where(models.User.company_id == company_id)
         .order_by(models.User.email, models.User.id)
     )
+    pat = search_pattern(search)
+    if pat is not None:
+        q = q.where(or_(
+            models.User.email.ilike(pat, escape="\\"),
+            models.User.employee_id.in_(
+                select(models.Employee.id).where(employee_full_name_expr().ilike(pat, escape="\\"))
+            ),
+        ))
+    if role and role.strip():
+        q = q.where(models.User.id.in_(
+            select(models.UserRole.user_id)
+            .join(models.Role, models.Role.id == models.UserRole.role_id)
+            .where(func.lower(models.Role.name) == role.strip().lower(), models.Role.company_id == company_id)
+        ))
+    if active is True:
+        q = q.where(models.User.status == "active")
+    elif active is False:
+        q = q.where(models.User.status != "active")
     if offset:
         q = q.offset(offset)
     if limit is not None:
@@ -625,6 +658,8 @@ def _user_role_rows(db: Session, user_id: uuid.UUID) -> list[models.UserRole]:
             .where(models.UserRole.user_id == user_id)
             .order_by(*USER_ROLE_ORDER)
         ).all()
+        # A soft-deleted role grants nothing (its user_roles / permission rows stay for a restore).
+        memo[key] = [ur for ur in memo[key] if ur.role is not None and ur.role.deleted_at is None]
     return memo[key]
 
 
@@ -1172,6 +1207,24 @@ def is_platform_super_admin(db: Session, admin: models.AdminUser | None) -> bool
     if admin is None or not admin.is_active or admin.role != PLATFORM_SUPER_ADMIN_ROLE:
         return False
     return db.scalar(select(models.PublicUser.id).where(models.PublicUser.id == admin.id)) is None
+
+
+def email_belongs_to_deleted_user(db: Session, email: str) -> bool:
+    """Phase 3 (D1): True when a SOFT-DELETED login (public.users / public.admin_users) owns this email and
+    no live one does. Creating a new account on it is refused (409): the Keycloak account of the deleted
+    user is only disabled, so the email can be used again only by restoring that user."""
+    from sqlalchemy import text as _t
+
+    normalized = (email or "").strip().lower()
+    if not normalized:
+        return False
+    return bool(db.execute(
+        _t(
+            "SELECT EXISTS (SELECT 1 FROM public.users WHERE lower(email) = :e AND deleted_at IS NOT NULL) "
+            "OR EXISTS (SELECT 1 FROM public.admin_users WHERE lower(email) = :e AND deleted_at IS NOT NULL)"
+        ),
+        {"e": normalized},
+    ).scalar())
 
 
 def find_admin_user_by_email(db: Session, email: str) -> models.AdminUser | None:
@@ -3028,8 +3081,8 @@ def update_band(
     return band
 
 
-def delete_band(db: Session, band: models.Band) -> None:
-    """Hard delete -- unlike Designation (which core.employees.designation_id
+def delete_band(db: Session, band: models.Band, reason: str | None = None) -> None:
+    """Soft delete (deleted_at) -- unlike Designation (which core.employees.designation_id
     actually references, so it's only ever soft-deleted/deactivated),
     core.employees.band is a bare integer with no reference to core.bands,
     so nothing is left dangling at the DB level. Still guarded at the
@@ -3049,12 +3102,11 @@ def delete_band(db: Session, band: models.Band) -> None:
             f"Cannot delete band '{band.name}' -- {in_use} employee(s) are "
             "currently assigned to it. Deactivate it instead."
         )
-    db.delete(band)
-    db.flush()
+    soft_delete.mark_deleted(db, band, reason)
 
 
-def delete_role(db: Session, role: models.Role) -> None:
-    """Hard delete -- guarded the same way delete_band is: raises ValueError
+def delete_role(db: Session, role: models.Role, reason: str | None = None) -> None:
+    """Soft delete (deleted_at; its permission rows stay for a restore) -- guarded the same way delete_band is: raises ValueError
     (turned into a clean 409 by the router) instead of a raw FK-violation
     500 whenever anything still points at this role. RolePermission rows
     are not checked -- Role.role_permissions has cascade="all,
@@ -3113,8 +3165,7 @@ def delete_role(db: Session, role: models.Role) -> None:
             f"Cannot delete role '{role.name}' -- it has role-specific Field Rule overrides."
         )
 
-    db.delete(role)
-    db.flush()
+    soft_delete.mark_deleted(db, role, reason)
 
 
 def employee_display_name(db: Session, employee_id: uuid.UUID | None) -> str:
@@ -3123,6 +3174,13 @@ def employee_display_name(db: Session, employee_id: uuid.UUID | None) -> str:
     employee = db.get(models.Employee, employee_id)
     if employee is None:
         return "—"
+    # The session's identity map holds objects only WEAKLY: without a strong
+    # reference the employee was garbage-collected right away and the next
+    # lookup of the same id queried again (an interview list resolved ~1,150
+    # names one query each). Keep it for this session's life: it's the same
+    # object the session tracks, so in-session edits and post-commit
+    # expiry/refresh behave exactly as before -- only repeat queries go.
+    db.info.setdefault("_employee_keepalive", {})[employee_id] = employee
     return f"{employee.first_name} {employee.last_name}".strip() if employee.last_name else employee.first_name
 
 
@@ -4081,9 +4139,13 @@ def update_project_id_format(
 
 
 def create_employee(
-    db: Session, company_id: uuid.UUID, payload
+    db: Session, company_id: uuid.UUID, payload, *, sync_keycloak: bool = False, actor_id: uuid.UUID | None = None
 ) -> models.Employee:
-    """Concurrency-safe insert -- see generate_employee_code for how the
+    """sync_keycloak=True (the admin-facing create paths: POST /api/employees and the recruitment hire step) also creates the login in
+    Keycloak inside this transaction (app/keycloak_sync.py): Keycloak down -> HTTP 502 and the caller rolls back; seed scripts and
+    tenant provisioning leave it False and never call Keycloak.
+
+    Concurrency-safe insert -- see generate_employee_code for how the
     Employee Code itself is generated and protected against concurrent
     duplicates.
 
@@ -4216,6 +4278,10 @@ def create_employee(
     existing_user = find_user_by_email(db, work_email)
     if existing_user is not None:
         raise ValueError(f"An account with email '{work_email}' already exists")
+    if email_belongs_to_deleted_user(db, work_email):
+        raise ValueError(
+            f"The email '{work_email}' belongs to a deleted user. Restore that user instead of creating a new account"
+        )
 
     employee = models.Employee(
         id=uuid.uuid4(),
@@ -4301,6 +4367,15 @@ def create_employee(
         company_id=company_id,
         employee_id=employee.id,
     )
+    if sync_keycloak:
+        # Same login in Keycloak (+ the portal link rows) so the person can also sign in through the ERP portal. Raises HTTPException
+        # 502/422 on failure; the caller rolls the whole transaction back and a Keycloak user made here is removed again.
+        from . import keycloak_sync
+
+        keycloak_sync.provision_user(
+            db, email=work_email, first_name=payload.first_name or "", last_name=payload.last_name or "",
+            password=payload.password, user_id=user.id, role_id=role.id, tenant_slug=live_tenant_slug, actor_id=actor_id,
+        )
 
     if payload.qualification or payload.institute or payload.specialization or payload.year_of_passing:
         db.add(
@@ -4743,6 +4818,9 @@ def list_employees_full(
         select(models.SalarySlip, models.PayrollRun)
         .join(models.PayrollRun, models.PayrollRun.id == models.SalarySlip.payroll_run_id)
         .where(models.SalarySlip.employee_id.in_(ids))
+        # Only published payroll (locked / paid): a draft or unapproved run
+        # must never show up as someone's pay on their profile.
+        .where(models.PayrollRun.status.in_(("locked", "paid")))
         .order_by(models.PayrollRun.period_year.desc(), models.PayrollRun.period_month.desc())
     ).all():
         latest_slip.setdefault(slip.employee_id, (slip, run))  # first = most recent run
@@ -5104,8 +5182,8 @@ def update_shift(db: Session, shift: models.Shift, updates: dict) -> models.Shif
     return shift
 
 
-def delete_shift(db: Session, shift: models.Shift) -> None:
-    """Hard delete -- guarded at the application level (hcm_shift_assignments
+def delete_shift(db: Session, shift: models.Shift, reason: str | None = None) -> None:
+    """Soft delete (deleted_at) -- guarded at the application level (hcm_shift_assignments
     has no DB foreign key on shift_id, so nothing would stop an orphaned
     reference otherwise): a shift with any assignment history, past or
     present, can't be removed out from under it. Same pattern as
@@ -5121,8 +5199,7 @@ def delete_shift(db: Session, shift: models.Shift) -> None:
             f"Cannot delete shift '{shift.name}' -- {in_use} employee assignment(s) "
             "reference it. Deactivate it instead."
         )
-    db.delete(shift)
-    db.flush()
+    soft_delete.mark_deleted(db, shift, reason)
 
 
 def _shift_assignment_active_on(as_of_date: datetime.date):
@@ -6751,6 +6828,36 @@ class InvalidCursor(ValueError):
     """A pagination cursor that can't be decoded -- routers answer 400."""
 
 
+# ── Approvals inbox: refine a module list query in SQL ──────────────────────
+# routers/approval_inbox.py builds the unified inbox / Recent Decisions by
+# calling each module's own list handler, so visibility scoping and
+# serialization stay exactly that module's. To filter, order, limit and
+# COUNT those lists in SQL (Performance & Scalability Guide: never load a
+# whole table) it installs a refiner for ONE model around ONE handler call;
+# the list function of that model passes its fully scoped SELECT (WHERE and
+# ORDER BY applied, before OFFSET/LIMIT) through refine_list_query, and the
+# refiner returns the query to execute. With no refiner installed (every
+# normal HTTP request) refine_list_query returns the query unchanged.
+_LIST_QUERY_REFINER: contextvars.ContextVar = contextvars.ContextVar("list_query_refiner", default=None)
+
+
+@contextlib.contextmanager
+def list_query_refiner(model, refine):
+    """Within this block, refine_list_query(q, model) returns refine(q)."""
+    token = _LIST_QUERY_REFINER.set((model, refine))
+    try:
+        yield
+    finally:
+        _LIST_QUERY_REFINER.reset(token)
+
+
+def refine_list_query(q, model):
+    active = _LIST_QUERY_REFINER.get()
+    if active is None or active[0] is not model:
+        return q
+    return active[1](q)
+
+
 def encode_cursor(key: str, row_id: uuid.UUID) -> str:
     """API-04/C18: opaque keyset cursor -- urlsafe base64 of the JSON pair
     [sort_key, id]. Unlike the old f"{key}:{id}" string it survives sort
@@ -6776,6 +6883,17 @@ def decode_cursor(cursor: str) -> tuple[str, uuid.UUID]:
         raise InvalidCursor("Invalid pagination cursor") from exc
 
 
+def decode_keyset_cursor(cursor: str, parse_key) -> tuple:
+    """decode_cursor plus parsing its sort key with [parse_key] (e.g.
+    datetime.date.fromisoformat); any failure is InvalidCursor (routers
+    answer 400)."""
+    key, last_id = decode_cursor(cursor)
+    try:
+        return parse_key(key), last_id
+    except (TypeError, ValueError) as exc:
+        raise InvalidCursor("Invalid pagination cursor") from exc
+
+
 def list_attendance_records(
     db: Session,
     company_id: uuid.UUID,
@@ -6787,6 +6905,10 @@ def list_attendance_records(
     active_only: bool = False,
     sort_by: str | None = None,
     sort_dir: str | None = None,
+    search: str | None = None,
+    status: str | None = None,
+    department_id: uuid.UUID | None = None,
+    branch_id: uuid.UUID | None = None,
 ) -> dict:
     """Cursor-keyed pagination, newest day first and -- within a day --
     the latest check-in first (09:15 above 09:10): (attendance_date DESC,
@@ -6803,12 +6925,18 @@ def list_attendance_records(
 
     sort_by / sort_dir (see ATTENDANCE_SORT_KEYS): any other order than the
     default newest-first is served by _sorted_attendance_page -- same
-    filters and scope, offset-keyed cursor."""
+    filters and scope, offset-keyed cursor.
+
+    search (employee name / code, wildcard-escaped), status (a display
+    label, see _attendance_status_clause), department_id and branch_id only
+    ever narrow the rows further -- the company / employee_ids scope above
+    is applied first and never widened."""
     if sort_by not in (None, "date") or sort_dir not in (None, "desc"):
         return _sorted_attendance_page(
             db, company_id, limit=limit, cursor=cursor, employee_ids=employee_ids,
             from_date=from_date, to_date=to_date, active_only=active_only,
             sort_by=sort_by or "date", sort_dir=sort_dir or "asc",
+            search=search, status=status, department_id=department_id, branch_id=branch_id,
         )
     q = select(models.AttendanceRecord).where(
         models.AttendanceRecord.company_id == company_id
@@ -6819,10 +6947,14 @@ def list_attendance_records(
         q = q.where(models.AttendanceRecord.attendance_date >= from_date)
     if to_date is not None:
         q = q.where(models.AttendanceRecord.attendance_date <= to_date)
-    if active_only:
-        q = q.join(
-            models.Employee, models.Employee.id == models.AttendanceRecord.employee_id
-        ).where(models.Employee.is_active.is_(True))
+    search_term = (search or "").strip()
+    if active_only or search_term or department_id is not None or branch_id is not None:
+        q = q.join(models.Employee, models.Employee.id == models.AttendanceRecord.employee_id)
+        if active_only:
+            q = q.where(models.Employee.is_active.is_(True))
+        q = _attendance_employee_filters(q, search_term, department_id, branch_id)
+    if status:
+        q = q.where(_attendance_status_clause(db, company_id, status))
     AR = models.AttendanceRecord
     if cursor:
         key, cur_id = decode_cursor(cursor)
@@ -6856,6 +6988,8 @@ def list_attendance_records(
             selectinload(models.Employee.designation),
         ),
         selectinload(models.AttendanceRecord.breaks),
+        # Clock sessions too (were lazy-loaded once per row of the page).
+        selectinload(models.AttendanceRecord.sessions),
     ).order_by(
         AR.attendance_date.desc(),
         AR.check_in.desc().nulls_last(),
@@ -6905,6 +7039,63 @@ def _local_time_of(col, tz: datetime.tzinfo):
     return sa_cast(func.timezone("UTC", col) + literal(offset), sa_Time)
 
 
+def _effective_status_expr(db: Session, company_id: uuid.UUID):
+    """_effective_attendance_status in SQL (the stored status with the
+    read-time regularized / missing check-in / missing check-out override)."""
+    AR = models.AttendanceRecord
+    return sa_case(
+        (AR.status == "regularized", "regularized"),
+        (AR.check_in.is_(None) & AR.check_out.isnot(None), "missing_checkin"),
+        (
+            AR.check_in.isnot(None) & AR.check_out.is_(None)
+            & (AR.attendance_date < company_today(db, company_id)),
+            "missing_checkout",
+        ),
+        else_=AR.status,
+    )
+
+
+def _attendance_status_clause(db: Session, company_id: uuid.UUID, label: str):
+    """SQL for "rows the table would display with this status label" -- the
+    same derivation the client used: the effective status, with
+    absent / missing-check-in/out rows on a day of final-approved leave shown
+    as On Leave (overlay_approved_leave). Unknown label -> ValueError."""
+    codes = {v: k for k, v in _ATTENDANCE_STATUS_LABELS.items()}
+    code = codes.get(label.strip())
+    if code is None:
+        raise ValueError(f"Unknown attendance status: {label}")
+    LR = models.LeaveRequest
+    AR = models.AttendanceRecord
+    covered = (
+        select(LR.id)
+        .where(
+            LR.employee_id == AR.employee_id, LR.status == "approved",
+            LR.from_date <= AR.attendance_date, LR.to_date >= AR.attendance_date,
+        )
+        .correlate(AR)
+        .exists()
+    )
+    effective = _effective_status_expr(db, company_id)
+    overridable = effective.in_(_LEAVE_OVERRIDABLE_STATUSES)
+    if code == "on_leave":
+        return (effective == "on_leave") | (overridable & covered)
+    if code in _LEAVE_OVERRIDABLE_STATUSES:
+        return (effective == code) & ~covered
+    return effective == code
+
+
+def _attendance_employee_filters(q, search: str, department_id, branch_id):
+    """Name / code search and department / branch narrowing; the query must
+    already join models.Employee."""
+    E = models.Employee
+    q = _employee_search_clause(q, search)
+    if department_id is not None:
+        q = q.where(E.department_id == department_id)
+    if branch_id is not None:
+        q = q.where(E.branch_id == branch_id)
+    return q
+
+
 def _attendance_sort_expr(db: Session, company_id: uuid.UUID, sort_by: str):
     """SQL expression for one ATTENDANCE_SORT_KEYS value (the query joins
     Employee, and outer-joins Department and Designation)."""
@@ -6944,16 +7135,7 @@ def _attendance_sort_expr(db: Session, company_id: uuid.UUID, sort_by: str):
         return func.lower(AR.work_mode)
     if sort_by == "status":
         # _effective_attendance_status in SQL, then its display label.
-        effective = sa_case(
-            (AR.status == "regularized", "regularized"),
-            (AR.check_in.is_(None) & AR.check_out.isnot(None), "missing_checkin"),
-            (
-                AR.check_in.isnot(None) & AR.check_out.is_(None)
-                & (AR.attendance_date < company_today(db, company_id)),
-                "missing_checkout",
-            ),
-            else_=AR.status,
-        )
+        effective = _effective_status_expr(db, company_id)
         return func.lower(sa_case(
             *[(effective == code, label) for code, label in _ATTENDANCE_STATUS_LABELS.items()],
             else_=func.initcap(func.replace(effective, "_", " ")),
@@ -6973,6 +7155,10 @@ def _sorted_attendance_page(
     active_only: bool,
     sort_by: str,
     sort_dir: str,
+    search: str | None = None,
+    status: str | None = None,
+    department_id: uuid.UUID | None = None,
+    branch_id: uuid.UUID | None = None,
 ) -> dict:
     """list_attendance_records ordered by any ATTENDANCE_SORT_KEYS column.
     Empty values sort last in both directions; ties fall back to newest
@@ -7004,6 +7190,9 @@ def _sorted_attendance_page(
         q = q.where(AR.attendance_date <= to_date)
     if active_only:
         q = q.where(E.is_active.is_(True))
+    q = _attendance_employee_filters(q, (search or "").strip(), department_id, branch_id)
+    if status:
+        q = q.where(_attendance_status_clause(db, company_id, status))
     expr = _attendance_sort_expr(db, company_id, sort_by)
     ordered = expr.asc() if sort_dir == "asc" else expr.desc()
     # Check-In / Check-Out: "who checked in (out) first" is a per-day
@@ -7017,6 +7206,7 @@ def _sorted_attendance_page(
                 selectinload(models.Employee.designation),
             ),
             selectinload(AR.breaks),
+            selectinload(AR.sessions),
         )
         .order_by(*by_day, ordered.nulls_last(), AR.attendance_date.desc(), AR.id.desc())
         .offset(offset)
@@ -7062,17 +7252,49 @@ def list_regularizations(
     employee_ids: list[uuid.UUID] | None = None,
     limit: int | None = None,
     offset: int = 0,
+    history: bool = False,
+    cursor: str | None = None,
+    record_id: uuid.UUID | None = None,
+    search: str | None = None,
+    from_date: datetime.date | None = None,
+    to_date: datetime.date | None = None,
 ) -> list[models.AttendanceRegularization]:
+    """Newest attendance_date first (id DESC tie-breaker).
+
+    record_id: just that one row (a deep link to a row not loaded yet);
+    every other filter, incl. employee_ids visibility, still applies.
+    history: only decided rows (anything but pending).
+    cursor: keyset cursor from encode_cursor(attendance_date, id) of the
+    previous page's last row (Performance & Scalability Guide s2); raises
+    InvalidCursor when it can't be decoded."""
+    AR = models.AttendanceRegularization
     q = (
-        select(models.AttendanceRegularization)
-        .join(models.Employee, models.Employee.id == models.AttendanceRegularization.employee_id)
+        select(AR)
+        .join(models.Employee, models.Employee.id == AR.employee_id)
         .where(models.Employee.company_id == company_id)
     )
     if status is not None:
-        q = q.where(models.AttendanceRegularization.status == status)
+        q = q.where(AR.status == status)
     if employee_ids is not None:
-        q = q.where(models.AttendanceRegularization.employee_id.in_(employee_ids))
-    q = q.order_by(models.AttendanceRegularization.attendance_date.desc(), models.AttendanceRegularization.id)
+        q = q.where(AR.employee_id.in_(employee_ids))
+    if history:
+        q = q.where(AR.status != "pending")
+    if record_id is not None:
+        q = q.where(AR.id == record_id)
+    if from_date is not None:
+        q = q.where(AR.attendance_date >= from_date)
+    if to_date is not None:
+        q = q.where(AR.attendance_date <= to_date)
+    q = _employee_search_clause(q, search)  # Employee is already joined
+    if cursor:
+        key, last_id = decode_cursor(cursor)
+        try:
+            last_date = datetime.date.fromisoformat(key)
+        except ValueError as exc:
+            raise InvalidCursor("Invalid pagination cursor") from exc
+        q = q.where(tuple_(AR.attendance_date, AR.id) < tuple_(last_date, last_id))
+    q = q.order_by(AR.attendance_date.desc(), AR.id.desc())
+    q = refine_list_query(q, AR)
     if offset:
         q = q.offset(offset)
     if limit is not None:
@@ -7441,7 +7663,28 @@ def list_leave_requests(
     employee_ids: list[uuid.UUID] | None = None,
     limit: int | None = None,
     offset: int = 0,
+    open_only: bool = False,
+    history: bool = False,
+    ends_on_or_after: datetime.date | None = None,
+    cursor: str | None = None,
+    record_id: uuid.UUID | None = None,
+    search: str | None = None,
+    leave_type_id: uuid.UUID | None = None,
+    from_date: datetime.date | None = None,
+    to_date: datetime.date | None = None,
 ) -> list[models.LeaveRequest]:
+    """Leave requests, newest from_date first (id DESC tie-breaker).
+
+    record_id: just that one request (a deep link to a row not loaded yet);
+    every other filter, incl. employee_ids visibility, still applies.
+
+    open_only: still awaiting a decision (pending / l1_approved).
+    history:   everything else (decided, cancelled, sent back, ...).
+    ends_on_or_after: only requests whose to_date >= this date.
+    cursor: keyset cursor from encode_cursor(from_date, id) of the last row
+    of the previous page (Performance & Scalability Guide s2); raises
+    InvalidCursor when it can't be decoded."""
+    open_statuses = ("pending", "l1_approved")
     q = (
         select(models.LeaveRequest)
         .options(
@@ -7454,7 +7697,33 @@ def list_leave_requests(
         q = q.where(models.LeaveRequest.status == status)
     if employee_ids is not None:
         q = q.where(models.LeaveRequest.employee_id.in_(employee_ids))
-    q = q.order_by(models.LeaveRequest.from_date.desc(), models.LeaveRequest.id)
+    if open_only:
+        q = q.where(models.LeaveRequest.status.in_(open_statuses))
+    if history:
+        q = q.where(models.LeaveRequest.status.not_in(open_statuses))
+    if ends_on_or_after is not None:
+        q = q.where(models.LeaveRequest.to_date >= ends_on_or_after)
+    if record_id is not None:
+        q = q.where(models.LeaveRequest.id == record_id)
+    if leave_type_id is not None:
+        q = q.where(models.LeaveRequest.leave_type_id == leave_type_id)
+    # Date overlap: the leave spans any day of [from_date, to_date].
+    if from_date is not None:
+        q = q.where(models.LeaveRequest.to_date >= from_date)
+    if to_date is not None:
+        q = q.where(models.LeaveRequest.from_date <= to_date)
+    q = _employee_search_filter(q, models.LeaveRequest.employee_id, search)
+    if cursor:
+        key, last_id = decode_cursor(cursor)
+        try:
+            last_date = datetime.date.fromisoformat(key)
+        except ValueError as exc:
+            raise InvalidCursor("Invalid pagination cursor") from exc
+        q = q.where(
+            tuple_(models.LeaveRequest.from_date, models.LeaveRequest.id) < tuple_(last_date, last_id)
+        )
+    q = q.order_by(models.LeaveRequest.from_date.desc(), models.LeaveRequest.id.desc())
+    q = refine_list_query(q, models.LeaveRequest)
     if offset:
         q = q.offset(offset)
     if limit is not None:
@@ -7623,6 +7892,7 @@ def list_audit_logs(
     offset: int = 0,
     from_date: datetime.date | None = None,
     to_date: datetime.date | None = None,
+    search: str | None = None,
 ) -> list[models.AuditLog]:
     """Previously capped at the 200 most-recent rows with no way to page
     past that or filter by date -- callers needing older history had no
@@ -7636,6 +7906,28 @@ def list_audit_logs(
         q = q.where(models.AuditLog.created_at >= from_date)
     if to_date is not None:
         q = q.where(models.AuditLog.created_at < to_date + datetime.timedelta(days=1))
+    pat = search_pattern(search)
+    if pat is not None:
+        # actor (user email / employee name), action and entity (stored with
+        # underscores, shown with spaces -- match either spelling).
+        spaced = search_pattern((search or "").strip().replace(" ", "_"))
+        q = q.where(or_(
+            models.AuditLog.action.ilike(pat, escape="\\"),
+            models.AuditLog.action.ilike(spaced, escape="\\"),
+            models.AuditLog.doctype.ilike(pat, escape="\\"),
+            models.AuditLog.doctype.ilike(spaced, escape="\\"),
+            models.AuditLog.user_id.in_(
+                select(models.User.id).where(
+                    models.User.company_id == company_id,
+                    or_(
+                        models.User.email.ilike(pat, escape="\\"),
+                        models.User.employee_id.in_(
+                            select(models.Employee.id).where(employee_full_name_expr().ilike(pat, escape="\\"))
+                        ),
+                    ),
+                )
+            ),
+        ))
     return db.scalars(
         q.order_by(models.AuditLog.created_at.desc()).offset(offset).limit(min(limit, 200))
     ).all()
@@ -8466,9 +8758,9 @@ def get_attachment_for_entity(
     )
 
 
-def delete_attachment(db: Session, attachment: models.Attachment) -> None:
-    db.delete(attachment)
-    db.flush()
+def delete_attachment(db: Session, attachment: models.Attachment, reason: str | None = None) -> None:
+    """Soft delete; the stored file is kept (receipts / documents are evidence)."""
+    soft_delete.mark_deleted(db, attachment, reason)
 
 
 # ---------------------------------------------------------------------------
@@ -8476,11 +8768,44 @@ def delete_attachment(db: Session, attachment: models.Attachment) -> None:
 # ---------------------------------------------------------------------------
 
 
+RELEASED_RUN_STATES = ("locked", "paid")
+
+
+def _payslip_filters(
+    q, employee_ids: list[uuid.UUID] | None, period_year: int | None, period_month: int | None,
+    released_only: bool = False,
+):
+    """Shared WHERE for list_payslips / payslip_totals (q already joins
+    SalarySlip + PayrollRun). released_only: only slips of locked / paid
+    runs -- what an employee may see of their own pay (a generated or
+    approved run can still change)."""
+    if released_only:
+        q = q.where(models.PayrollRun.status.in_(RELEASED_RUN_STATES))
+    if employee_ids is not None:
+        q = q.where(models.SalarySlip.employee_id.in_(employee_ids))
+    if period_year is not None:
+        q = q.where(models.PayrollRun.period_year == period_year)
+    if period_month is not None:
+        q = q.where(models.PayrollRun.period_month == period_month)
+    return q
+
+
 def list_payslips(
-    db: Session, company_id: uuid.UUID, limit: int | None = None, offset: int = 0
+    db: Session, company_id: uuid.UUID, limit: int | None = None, offset: int = 0,
+    employee_id: uuid.UUID | None = None,
+    employee_ids: list[uuid.UUID] | None = None,
+    period_year: int | None = None,
+    period_month: int | None = None,
+    cursor: str | None = None,
+    released_only: bool = False,
 ) -> list[dict]:
     """Payroll > Payslips -- every real hcm.salary_slips row, newest run
-    first, with the payroll_runs period formatted for display."""
+    first (id DESC tie-breaker), with the payroll_runs period formatted for
+    display. [employee_id]/[employee_ids] given: only those employees'
+    payslips; [period_year]/[period_month]: one pay period (all filtered and
+    paged in SQL). cursor: keyset cursor encode_cursor("YYYY-MM", slip id)
+    of the previous page's last row (each row's `period_key`); raises
+    InvalidCursor when it can't be decoded."""
     q = (
         select(models.SalarySlip, models.PayrollRun)
         .join(models.PayrollRun, models.PayrollRun.id == models.SalarySlip.payroll_run_id)
@@ -8489,9 +8814,23 @@ def list_payslips(
         .order_by(
             models.PayrollRun.period_year.desc(),
             models.PayrollRun.period_month.desc(),
-            models.SalarySlip.id,
+            models.SalarySlip.id.desc(),
         )
     )
+    if employee_id is not None:
+        q = q.where(models.SalarySlip.employee_id == employee_id)
+    q = _payslip_filters(q, employee_ids, period_year, period_month, released_only)
+    if cursor:
+        key, last_id = decode_cursor(cursor)
+        try:
+            year_s, month_s = key.split("-")
+            last_year, last_month = int(year_s), int(month_s)
+        except ValueError as exc:
+            raise InvalidCursor("Invalid pagination cursor") from exc
+        q = q.where(
+            tuple_(models.PayrollRun.period_year, models.PayrollRun.period_month, models.SalarySlip.id)
+            < tuple_(last_year, last_month, last_id)
+        )
     if offset:
         q = q.offset(offset)
     if limit is not None:
@@ -8507,9 +8846,48 @@ def list_payslips(
             "net": round(_num(slip.net_pay)),
             "reimbursements": round(_num(slip.reimbursements_total)),
             "status": slip.status,
+            "run_status": run.status,
+            # Keyset cursor key (not part of PayslipOut -- dropped on output).
+            "period_key": f"{run.period_year:04d}-{run.period_month:02d}",
         }
         for slip, run in rows
     ]
+
+
+def payslip_totals(
+    db: Session, company_id: uuid.UUID,
+    employee_ids: list[uuid.UUID] | None = None,
+    period_year: int | None = None,
+    period_month: int | None = None,
+    released_only: bool = False,
+) -> dict:
+    """Count / gross / net over EVERY payslip matching list_payslips' filters
+    (one SQL aggregate) -- the Payslips drill-down header's figures, so they
+    never come from a partially loaded page. Sums the per-row rounded
+    amounts, i.e. exactly what the listed rows add up to: list_payslips
+    rounds each row with Python's round() (half to even), so the SQL does
+    the same -- Postgres round() alone rounds .5 away from zero."""
+
+    def half_even(col):
+        # x.5 exactly -> nearest even integer (2 * round(x / 2)); else round(x).
+        return sa_case(
+            (col - func.floor(col) == 0.5, 2 * func.round(col / 2)),
+            else_=func.round(col),
+        )
+
+    q = (
+        select(
+            func.count(models.SalarySlip.id),
+            func.coalesce(func.sum(half_even(models.SalarySlip.gross_pay)), 0),
+            func.coalesce(func.sum(half_even(models.SalarySlip.net_pay)), 0),
+        )
+        .join(models.PayrollRun, models.PayrollRun.id == models.SalarySlip.payroll_run_id)
+        .join(models.Employee, models.Employee.id == models.SalarySlip.employee_id)
+        .where(models.Employee.company_id == company_id)
+    )
+    q = _payslip_filters(q, employee_ids, period_year, period_month, released_only)
+    count, gross, net = db.execute(q).one()
+    return {"count": int(count or 0), "gross": round(_num(gross)), "net": round(_num(net))}
 
 
 def payroll_dashboard_summary(db: Session, company_id: uuid.UUID) -> dict:
@@ -8579,6 +8957,72 @@ def list_salary_components(db: Session, company_id: uuid.UUID) -> list[models.Sa
     ).all()
 
 
+def _assert_component_name_free(db: Session, company_id: uuid.UUID, name: str,
+                                exclude_id: uuid.UUID | None = None) -> None:
+    """Component names are unique within a company (ignoring case / spacing)."""
+    q = select(models.SalaryComponent.id).where(
+        models.SalaryComponent.company_id == company_id,
+        func.lower(models.SalaryComponent.name) == name.strip().lower())
+    if exclude_id is not None:
+        q = q.where(models.SalaryComponent.id != exclude_id)
+    if db.scalar(q.limit(1)) is not None:
+        raise ValueError(f"A component named '{name}' already exists. Use a different name.")
+
+
+def _next_component_code(db: Session, company_id: uuid.UUID, name: str) -> str:
+    base = "".join(ch for ch in name.upper() if ch.isalnum())[:8] or "COMP"
+    taken = {(c or "").lower() for (c,) in db.execute(select(models.SalaryComponent.code).where(
+        models.SalaryComponent.company_id == company_id))}
+    code, n = base, 1
+    while code.lower() in taken:
+        n += 1
+        code = f"{base[:12]}{n}"
+    return code
+
+
+def salary_component_usage(db: Session, component_ids: list[uuid.UUID]) -> dict:
+    """{component_id: (structures using it, payslip lines using it)} -- two queries."""
+    if not component_ids:
+        return {}
+    sl = dict(db.execute(select(models.SalaryStructureLine.component_id,
+                                func.count(func.distinct(models.SalaryStructureLine.structure_id)))
+                         .join(models.SalaryStructure, models.SalaryStructure.id == models.SalaryStructureLine.structure_id)
+                         .where(models.SalaryStructureLine.component_id.in_(component_ids),
+                                models.SalaryStructure.deleted_at.is_(None))
+                         .group_by(models.SalaryStructureLine.component_id)).all())
+    pl = dict(db.execute(select(models.SalarySlipLine.component_id, func.count(models.SalarySlipLine.id))
+                         .where(models.SalarySlipLine.component_id.in_(component_ids))
+                         .group_by(models.SalarySlipLine.component_id)).all())
+    return {cid: (int(sl.get(cid, 0)), int(pl.get(cid, 0))) for cid in component_ids}
+
+
+def is_system_salary_component(component: models.SalaryComponent) -> bool:
+    """Components payroll itself creates and computes -- never deleted / retyped."""
+    from .payroll_rules import SYSTEM_CODES
+    code = (component.code or "").upper()
+    return (component.calc_type in ("stat_pf", "stat_esi") or code in SYSTEM_CODES
+            or code in ("PF", "ESI", "PT", "PF-ER", "ESI-ER", "TDS-194J"))
+
+
+def delete_salary_component(db: Session, company_id: uuid.UUID, component_id: uuid.UUID) -> None:
+    component = db.get(models.SalaryComponent, component_id)
+    if component is None or component.company_id != company_id:
+        raise LookupError("Salary component not found")
+    if is_system_salary_component(component):
+        raise ValueError(f"'{component.name}' is managed by payroll itself and cannot be deleted.")
+    structs, slips = salary_component_usage(db, [component_id])[component_id]
+    if structs or slips:
+        parts = []
+        if structs:
+            parts.append(f"{structs} salary structure{'s' if structs != 1 else ''}")
+        if slips:
+            parts.append(f"{slips} payslip line{'s' if slips != 1 else ''}")
+        raise ValueError(f"'{component.name}' is used in {' and '.join(parts)}, so it can't be deleted. "
+                         "Mark it inactive instead.")
+    db.delete(component)
+    db.flush()
+
+
 def create_salary_component(
     db: Session,
     company_id: uuid.UUID,
@@ -8587,10 +9031,24 @@ def create_salary_component(
     component_type: str,
     calc_type: str,
     is_taxable: bool,
+    system: bool = False,
 ) -> models.SalaryComponent:
+    name = " ".join((name or "").split())
+    if not name:
+        raise ValueError("Give the component a name.")
+    if system and code:
+        # Payroll's own lines (arrears, TDS, ...) are created by the engine: never fail a run
+        # because a user already made a component with the same display name.
+        try:
+            _assert_component_name_free(db, company_id, name)
+        except ValueError:
+            name = f"{name} [{code}]"[:80]
+    else:
+        _assert_component_name_free(db, company_id, name)
+    code = (code or "").strip() or _next_component_code(db, company_id, name)
     existing = db.scalar(
         select(models.SalaryComponent).where(
-            models.SalaryComponent.company_id == company_id, models.SalaryComponent.code == code
+            models.SalaryComponent.company_id == company_id, func.lower(models.SalaryComponent.code) == code.lower()
         )
     )
     if existing is not None:
@@ -8616,29 +9074,57 @@ def update_salary_component(
     component_type: str | None = None,
     calc_type: str | None = None,
     is_taxable: bool | None = None,
+    is_active: bool | None = None,
 ) -> models.SalaryComponent | None:
     component = db.get(models.SalaryComponent, component_id)
     if component is None:
         return None
-    if name is not None:
+    system = is_system_salary_component(component)
+    if name is not None and " ".join(name.split()) != component.name:
+        name = " ".join(name.split())
+        if system:
+            raise ValueError(f"'{component.name}' is managed by payroll itself and cannot be renamed.")
+        _assert_component_name_free(db, component.company_id, name, exclude_id=component.id)
         component.name = name
+    changing = ((component_type is not None and component_type != component.component_type)
+                or (calc_type is not None and calc_type != component.calc_type)
+                or (is_taxable is not None and is_taxable != component.is_taxable))
+    if changing:
+        if system:
+            raise ValueError(f"'{component.name}' is managed by payroll itself; its type can't be changed.")
+        structs, slips = salary_component_usage(db, [component.id])[component.id]
+        if structs or slips:
+            raise ValueError(f"'{component.name}' is already used in salary structures or payslips, so its type, "
+                             "calculation and tax setting are locked. You can still rename it.")
     if component_type is not None:
         component.component_type = component_type
     if calc_type is not None:
         component.calc_type = calc_type
     if is_taxable is not None:
         component.is_taxable = is_taxable
+    if is_active is not None:
+        if system and not is_active:
+            raise ValueError(f"'{component.name}' is managed by payroll itself and cannot be switched off here.")
+        component.is_active = is_active
     db.flush()
     return component
 
 
-def list_salary_structures(db: Session, company_id: uuid.UUID) -> list[models.SalaryStructure]:
-    return db.scalars(
+def list_salary_structures(
+    db: Session, company_id: uuid.UUID, search: str | None = None, is_active: bool | None = None,
+) -> list[models.SalaryStructure]:
+    q = (
         select(models.SalaryStructure)
         .options(selectinload(models.SalaryStructure.lines).selectinload(models.SalaryStructureLine.component))
         .where(models.SalaryStructure.company_id == company_id)
         .order_by(models.SalaryStructure.name)
-    ).all()
+    )
+    pat = search_pattern(search)
+    if pat is not None:
+        q = q.where(models.SalaryStructure.name.ilike(pat, escape="\\"))
+    if is_active is not None:
+        q = q.where(models.SalaryStructure.is_active == is_active)
+    return db.scalars(q).all()
 
 
 def _replace_salary_structure_lines(
@@ -8733,15 +9219,15 @@ def update_salary_structure(
     return structure
 
 
-def delete_salary_structure(db: Session, structure_id: uuid.UUID) -> bool:
-    """Permanently removes a structure -- refuses (ValueError, router turns
+def delete_salary_structure(db: Session, structure_id: uuid.UUID, reason: str | None = None) -> bool:
+    """Soft-deletes a structure (its lines stay for a restore) -- refuses (ValueError, router turns
     this into a 409) while any employee is still assigned to it, past or
     present, since deleting out from under a live assignment would silently
     break that employee's self-service view and future payroll runs.
     Reassign or deactivate first. Returns False if the structure doesn't
     exist (caller 404s)."""
     structure = db.get(models.SalaryStructure, structure_id)
-    if structure is None:
+    if structure is None or structure.deleted_at is not None:
         return False
     in_use = db.scalar(
         select(func.count(models.SalaryStructureAssignment.id)).where(
@@ -8752,16 +9238,12 @@ def delete_salary_structure(db: Session, structure_id: uuid.UUID) -> bool:
         raise ValueError(
             f"Cannot delete: {in_use} employee assignment(s) still reference this structure"
         )
-    db.execute(
-        delete(models.SalaryStructureLine).where(models.SalaryStructureLine.structure_id == structure_id)
-    )
-    db.delete(structure)
-    db.flush()
+    soft_delete.mark_deleted(db, structure, reason)
     return True
 
 
-def delete_salary_structure_assignment(db: Session, assignment_id: uuid.UUID) -> bool:
-    """Permanently removes one assignment (+ any of its Phase-1 overrides).
+def delete_salary_structure_assignment(db: Session, assignment_id: uuid.UUID, reason: str | None = None) -> bool:
+    """Soft-deletes one assignment (+ any of its Phase-1 overrides, same timestamp).
     Safe at any time -- already-generated payslips are frozen snapshots
     (hcm_salary_slips/_lines) with no FK back to the assignment that
     produced them, so deleting an assignment never touches historical
@@ -8769,12 +9251,10 @@ def delete_salary_structure_assignment(db: Session, assignment_id: uuid.UUID) ->
     assignment = db.get(models.SalaryStructureAssignment, assignment_id)
     if assignment is None:
         return False
-    db.execute(
-        delete(models.SalaryStructureAssignmentOverride).where(
-            models.SalaryStructureAssignmentOverride.assignment_id == assignment_id
-        )
-    )
-    db.delete(assignment)
+    soft_delete.mark_deleted(db, assignment, reason)
+    for ov in db.scalars(select(models.SalaryStructureAssignmentOverride).where(
+            models.SalaryStructureAssignmentOverride.assignment_id == assignment_id)):
+        ov.deleted_at, ov.deleted_by, ov.delete_reason = assignment.deleted_at, assignment.deleted_by, assignment.delete_reason
     db.flush()
     return True
 
@@ -8892,7 +9372,13 @@ def resync_draft_payroll_runs(
     return payroll_period.resync_runs_from(db, company_id, employee_id, effective_from)
 
 
-_STATUTORY_PF_RATE = 0.12
+
+
+def _statutory_default(code: str) -> float:
+    """Built-in statutory value in force today (previews; the payroll engine
+    additionally honours the company's own dated rules)."""
+    from . import statutory_rules
+    return statutory_rules.Rules().value(code, datetime.date.today())
 
 
 def _var_annual_configured_monthly_amount(
@@ -8987,7 +9473,7 @@ def _resolve_structure_lines_monthly(
 
     for line in flat_lines:
         if line.component.calc_type == "stat_pf":
-            natural = min(basic_amount or 0.0, pf_wage_ceiling) * _STATUTORY_PF_RATE
+            natural = min(basic_amount or 0.0, pf_wage_ceiling) * _statutory_default("PF_EMPLOYEE_RATE")
         elif line.component.calc_type == "var_annual":
             # Pure annual entitlement -- never auto-divided into a monthly
             # amount. _compute_and_write_slip injects the real amount (if
@@ -9018,7 +9504,8 @@ def _resolve_structure_lines_monthly(
     if esi_items:
         gross = sum(r["amount"] for r in resolved if r["component"].component_type == "earning")
         for r in esi_items:
-            r["amount"] = round(gross * 0.0075, 2) if 0 < gross <= 21000 else 0.0
+            r["amount"] = (round(gross * _statutory_default("ESI_EMPLOYEE_RATE"), 2)
+                           if 0 < gross <= _statutory_default("ESI_WAGE_CEILING") else 0.0)
 
     return resolved
 
@@ -9088,7 +9575,7 @@ def set_assignment_override(
 
 
 def delete_assignment_override(
-    db: Session, assignment_id: uuid.UUID, component_id: uuid.UUID
+    db: Session, assignment_id: uuid.UUID, component_id: uuid.UUID, reason: str | None = None
 ) -> bool:
     existing = db.scalar(
         select(models.SalaryStructureAssignmentOverride).where(
@@ -9098,8 +9585,7 @@ def delete_assignment_override(
     )
     if existing is None:
         return False
-    db.delete(existing)
-    db.flush()
+    soft_delete.mark_deleted(db, existing, reason)
     return True
 
 
@@ -9124,7 +9610,7 @@ def get_or_create_tds_component(db: Session, company_id: uuid.UUID) -> models.Sa
     if existing is not None:
         return existing
     return create_salary_component(
-        db, company_id, "Income Tax (TDS)", "TDS-EST", "tax", "flat", True,
+        db, company_id, "Income Tax (TDS)", "TDS-EST", "tax", "flat", True, system=True,
     )
 
 
@@ -9142,7 +9628,7 @@ def _ensure_lop_deduction_component(db: Session, company_id: uuid.UUID) -> model
     if existing is not None:
         return existing
     return create_salary_component(
-        db, company_id, "Loss of Pay (LOP)", "LOP-DED", "deduction", "flat", False,
+        db, company_id, "Loss of Pay (LOP)", "LOP-DED", "deduction", "flat", False, system=True,
     )
 
 
@@ -9159,7 +9645,7 @@ def _ensure_asset_deduction_component(db: Session, company_id: uuid.UUID) -> mod
     if existing is not None:
         return existing
     return create_salary_component(
-        db, company_id, "Asset Recovery Deduction", "ASSET-DED", "deduction", "flat", False,
+        db, company_id, "Asset Recovery Deduction", "ASSET-DED", "deduction", "flat", False, system=True,
     )
 
 
@@ -9918,6 +10404,7 @@ def run_has_paid_slip(db: Session, payroll_run_id: uuid.UUID) -> bool:
 def generate_payroll_slips(
     db: Session, company_id: uuid.UUID, payroll_run_id: uuid.UUID,
     actor_id: uuid.UUID | None = None,
+    skipped: "list[dict] | None" = None,
 ) -> list[models.SalarySlip]:
     """Payroll > Run Payroll's "Process"/"Generate" action: one slip per
     employee with a salary-structure assignment in force during the
@@ -9948,7 +10435,7 @@ def generate_payroll_slips(
     run = db.get(models.PayrollRun, payroll_run_id)
     if run is None or run.company_id != company_id:
         raise ValueError("Payroll run not found")
-    return payroll_period.generate_run(db, company_id, run, actor_id)
+    return payroll_period.generate_run(db, company_id, run, actor_id, skipped=skipped)
 
 
 def _compute_and_write_slip(
@@ -10101,7 +10588,7 @@ def _ensure_contract_fee_component(db: Session, company_id: uuid.UUID) -> models
         )
     )
     if component is None:
-        component = create_salary_component(db, company_id, "Contract Fee", "CONTRACT-FEE", "earning", "flat", True)
+        component = create_salary_component(db, company_id, "Contract Fee", "CONTRACT-FEE", "earning", "flat", True, system=True)
     return component
 
 
@@ -10414,14 +10901,14 @@ def _activate_html_template(db: Session, model, company_id: uuid.UUID, template_
     return target
 
 
-def _delete_html_template(db: Session, model, company_id: uuid.UUID, template_id: uuid.UUID, *, extra=None) -> None:
+def _delete_html_template(db: Session, model, company_id: uuid.UUID, template_id: uuid.UUID, *, extra=None,
+                          reason: str | None = None) -> None:
     target = _get_html_template_by_id(db, model, company_id, template_id, extra=extra)
     if target is None:
         raise ValueError("Template not found.")
     if target.is_active:
         raise ValueError("Make another template active before deleting this one.")
-    db.delete(target)
-    db.flush()
+    soft_delete.mark_deleted(db, target, reason)
 
 
 def get_payslip_html_template(
@@ -10492,8 +10979,8 @@ def update_payslip_html_template_by_id(
     return row
 
 
-def delete_payslip_html_template(db: Session, company_id: uuid.UUID, template_id: uuid.UUID) -> None:
-    _delete_html_template(db, models.PayslipHtmlTemplate, company_id, template_id)
+def delete_payslip_html_template(db: Session, company_id: uuid.UUID, template_id: uuid.UUID, reason: str | None = None) -> None:
+    _delete_html_template(db, models.PayslipHtmlTemplate, company_id, template_id, reason=reason)
 
 
 def activate_payslip_html_template(db: Session, company_id: uuid.UUID, template_id: uuid.UUID) -> models.PayslipHtmlTemplate:
@@ -10593,6 +11080,7 @@ def get_salary_slip_detail(db: Session, slip_id: uuid.UUID) -> dict | None:
     ).all()
 
     ytd_by_component: dict[uuid.UUID, float] = {}
+    ytd_totals: dict = {}
     if run is not None:
         company = db.get(models.Company, run.company_id)
         fy_start, _fy_end = _fiscal_year_window(company, run.to_date)
@@ -10611,6 +11099,13 @@ def get_salary_slip_detail(db: Session, slip_id: uuid.UUID) -> dict | None:
             .group_by(models.SalarySlipLine.component_id)
         ).all()
         ytd_by_component = {row.component_id: float(row[1]) for row in ytd_rows}
+        # Year-to-date totals over EVERY component paid this fiscal year (an earlier month's arrears or
+        # bonus is in the year's pay even when this month's payslip has no such line).
+        types = dict(db.execute(select(models.SalaryComponent.id, models.SalaryComponent.component_type)
+                                .where(models.SalaryComponent.id.in_(list(ytd_by_component) or [uuid.uuid4()]))).all())
+        for cid, total in ytd_by_component.items():
+            kind = types.get(cid)
+            ytd_totals[kind] = ytd_totals.get(kind, 0.0) + total
 
     # Payroll > Travel & Expense Reimbursements -- deliberately a SEPARATE
     # list from "lines" above (never a fake SalarySlipLine/SalaryComponent
@@ -10637,6 +11132,9 @@ def get_salary_slip_detail(db: Session, slip_id: uuid.UUID) -> dict | None:
             for line in lines
         ],
         "reimbursements": _slip_reimbursement_rows(db, reimbursement_lines),
+        "ytd_totals": ytd_totals,
+        "lop_day_basis": (getattr(db.get(models.CompanySettings, run.company_id), "lop_day_basis", None)
+                          if run is not None else None) or "calendar",
     }
 
 
@@ -10812,14 +11310,21 @@ def projected_salary_slip_detail(db: Session, employee_id: uuid.UUID) -> dict | 
             "projected": source}
 
 
-def list_payroll_runs(db: Session, company_id: uuid.UUID) -> list[models.PayrollRun]:
+def list_payroll_runs(
+    db: Session, company_id: uuid.UUID, limit: int | None = None, offset: int = 0,
+    year: int | None = None, status: str | None = None,
+) -> list[models.PayrollRun]:
     """Every payroll run this company has ever created, newest period
     first -- backs the payroll-run picker in the Variable Pay confirm-
     payment flow (and any other admin UI that needs "which runs exist")."""
+    q = select(models.PayrollRun).where(models.PayrollRun.company_id == company_id)
+    if year is not None:
+        q = q.where(models.PayrollRun.period_year == year)
+    if status and status.strip():
+        q = q.where(models.PayrollRun.status == status.strip().lower())
     return db.scalars(
-        select(models.PayrollRun)
-        .where(models.PayrollRun.company_id == company_id)
-        .order_by(models.PayrollRun.period_year.desc(), models.PayrollRun.period_month.desc())
+        q.order_by(models.PayrollRun.period_year.desc(), models.PayrollRun.period_month.desc(), models.PayrollRun.id)
+        .limit(limit).offset(offset)
     ).all()
 
 
@@ -10918,21 +11423,54 @@ def list_reimbursements(
     employee_ids: list[uuid.UUID] | None = None,
     limit: int | None = None,
     offset: int = 0,
+    open_only: bool = False,
+    history: bool = False,
+    cursor: str | None = None,
+    claim_id: uuid.UUID | None = None,
+    search: str | None = None,
+    status: str | None = None,
 ) -> list[models.ExpenseClaim]:
     """Reimbursements and Expense Reports share hcm.expense_claims --
     distinguished only by claim_no prefix (see create_reimbursement vs
     create_expense_report), since a reimbursement has no real doctype
-    column of its own to filter on."""
+    column of its own to filter on. Newest claim_date first (id DESC
+    tie-breaker).
+
+    open_only: still awaiting a decision (status 'pending').
+    history:   everything else.
+    cursor: keyset cursor encode_cursor(claim_date, id) of the previous
+    page's last row; raises InvalidCursor when it can't be decoded."""
     q = (
         select(models.ExpenseClaim)
         .where(
             models.ExpenseClaim.company_id == company_id,
             models.ExpenseClaim.claim_no.like("REIM-%"),
         )
-        .order_by(models.ExpenseClaim.claim_date.desc(), models.ExpenseClaim.id)
+        .order_by(models.ExpenseClaim.claim_date.desc(), models.ExpenseClaim.id.desc())
     )
     if employee_ids is not None:
         q = q.where(models.ExpenseClaim.employee_id.in_(employee_ids))
+    if claim_id is not None:
+        q = q.where(models.ExpenseClaim.id == claim_id)
+    if open_only:
+        q = q.where(models.ExpenseClaim.status == "pending")
+    if history:
+        q = q.where(models.ExpenseClaim.status != "pending")
+    if status and status.strip():
+        q = q.where(models.ExpenseClaim.status == status.strip().lower())
+    emp_ids = employee_search_ids(search)
+    if emp_ids is not None:
+        q = q.where(models.ExpenseClaim.employee_id.in_(emp_ids))
+    if cursor:
+        key, last_id = decode_cursor(cursor)
+        try:
+            last_date = datetime.date.fromisoformat(key)
+        except ValueError as exc:
+            raise InvalidCursor("Invalid pagination cursor") from exc
+        q = q.where(
+            tuple_(models.ExpenseClaim.claim_date, models.ExpenseClaim.id) < tuple_(last_date, last_id)
+        )
+    q = refine_list_query(q, models.ExpenseClaim)
     if offset:
         q = q.offset(offset)
     if limit is not None:
@@ -10948,15 +11486,38 @@ def get_expense_claim_for_update(db: Session, claim_id: uuid.UUID) -> models.Exp
     )
 
 
+def _after_id_cursor(q, id_column, cursor: str | None):
+    """Keyset paging for lists ordered by id ASC only: the cursor is
+    encode_cursor("", last id); rows strictly after it. Raises
+    InvalidCursor when it can't be decoded."""
+    if cursor:
+        _key, last_id = decode_cursor(cursor)
+        q = q.where(id_column > last_id)
+    return q
+
+
 def list_loans(
-    db: Session, company_id: uuid.UUID, limit: int | None = None, offset: int = 0
+    db: Session, company_id: uuid.UUID, limit: int | None = None, offset: int = 0,
+    employee_id: uuid.UUID | None = None,
+    cursor: str | None = None,
+    search: str | None = None, status: str | None = None,
 ) -> list[models.Loan]:
+    """[employee_id] given: only that employee's rows -- filtered in SQL.
+    cursor: see _after_id_cursor (order is id ASC)."""
     q = (
         select(models.Loan)
         .join(models.Employee, models.Employee.id == models.Loan.employee_id)
         .where(models.Employee.company_id == company_id)
         .order_by(models.Loan.id)
     )
+    if employee_id is not None:
+        q = q.where(models.Loan.employee_id == employee_id)
+    emp_ids = employee_search_ids(search)
+    if emp_ids is not None:
+        q = q.where(models.Loan.employee_id.in_(emp_ids))
+    if status and status.strip():
+        q = q.where(models.Loan.status == status.strip().lower())
+    q = _after_id_cursor(q, models.Loan.id, cursor)
     if offset:
         q = q.offset(offset)
     if limit is not None:
@@ -11001,14 +11562,27 @@ def create_loan(
 
 
 def list_tax_declarations(
-    db: Session, company_id: uuid.UUID, limit: int | None = None, offset: int = 0
+    db: Session, company_id: uuid.UUID, limit: int | None = None, offset: int = 0,
+    employee_id: uuid.UUID | None = None,
+    cursor: str | None = None,
+    search: str | None = None, status: str | None = None,
 ) -> list[models.TaxDeclaration]:
+    """[employee_id] given: only that employee's rows -- filtered in SQL.
+    cursor: see _after_id_cursor (order is id ASC)."""
     q = (
         select(models.TaxDeclaration)
         .join(models.Employee, models.Employee.id == models.TaxDeclaration.employee_id)
         .where(models.Employee.company_id == company_id)
         .order_by(models.TaxDeclaration.id)
     )
+    if employee_id is not None:
+        q = q.where(models.TaxDeclaration.employee_id == employee_id)
+    emp_ids = employee_search_ids(search)
+    if emp_ids is not None:
+        q = q.where(models.TaxDeclaration.employee_id.in_(emp_ids))
+    if status and status.strip():
+        q = q.where(models.TaxDeclaration.status == status.strip().lower())
+    q = _after_id_cursor(q, models.TaxDeclaration.id, cursor)
     if offset:
         q = q.offset(offset)
     if limit is not None:
@@ -11066,13 +11640,23 @@ _STAGE_DISPLAY = {
 
 
 def list_job_openings(
-    db: Session, company_id: uuid.UUID, limit: int | None = None, offset: int = 0
+    db: Session, company_id: uuid.UUID, limit: int | None = None, offset: int = 0,
+    status: list[str] | None = None, cursor: str | None = None,
 ) -> list[models.JobOpening]:
-    q = (
-        select(models.JobOpening)
-        .where(models.JobOpening.company_id == company_id)
-        .order_by(models.JobOpening.posted_date.desc(), models.JobOpening.id)
-    )
+    """Newest posted_date first (id DESC tie-breaker). cursor: keyset
+    cursor encode_cursor(posted_date, id) of the previous page's last row
+    (Performance & Scalability Guide s2); raises InvalidCursor."""
+    q = select(models.JobOpening).where(models.JobOpening.company_id == company_id)
+    if status:
+        q = q.where(models.JobOpening.status.in_(status))
+    if cursor:
+        key, last_id = decode_cursor(cursor)
+        try:
+            last_date = datetime.date.fromisoformat(key)
+        except ValueError as exc:
+            raise InvalidCursor("Invalid pagination cursor") from exc
+        q = q.where(tuple_(models.JobOpening.posted_date, models.JobOpening.id) < tuple_(last_date, last_id))
+    q = q.order_by(models.JobOpening.posted_date.desc(), models.JobOpening.id.desc())
     if offset:
         q = q.offset(offset)
     if limit is not None:
@@ -11080,9 +11664,20 @@ def list_job_openings(
     return db.scalars(q).all()
 
 
+def decode_date_cursor(cursor: str) -> tuple[datetime.date, uuid.UUID]:
+    """A keyset cursor whose sort key is an ISO date (encode_cursor(
+    date.isoformat(), id)); raises InvalidCursor."""
+    key, last_id = decode_cursor(cursor)
+    try:
+        return datetime.date.fromisoformat(key), last_id
+    except ValueError as exc:
+        raise InvalidCursor("Invalid pagination cursor") from exc
+
+
 def list_lifecycle_events(
     db: Session, company_id: uuid.UUID, limit: int | None = None, offset: int = 0,
     visible_ids: "set[uuid.UUID] | None" = None,
+    cursor: str | None = None,
 ) -> list[dict]:
     """People > Transfers & Promotions. Empty for every company today
     (hcm.employee_lifecycle_events has zero rows) -- the caller shows an
@@ -11107,10 +11702,16 @@ def list_lifecycle_events(
             ]
         )
         .where(models.Employee.company_id == company_id)
-        .order_by(models.EmployeeLifecycleEvent.event_date.desc(), models.EmployeeLifecycleEvent.id)
+        # Newest first, id DESC tie-breaker: the keyset cursor below
+        # (encode_cursor(event_date, id) of the previous page's last row).
+        .order_by(models.EmployeeLifecycleEvent.event_date.desc(), models.EmployeeLifecycleEvent.id.desc())
     )
     if visible_ids is not None:  # H-03: the caller's People visibility
         q = q.where(models.Employee.id.in_(list(visible_ids)))
+    if cursor:
+        last_date, last_id = decode_date_cursor(cursor)
+        q = q.where(tuple_(models.EmployeeLifecycleEvent.event_date, models.EmployeeLifecycleEvent.id)
+                    < tuple_(last_date, last_id))
     if offset:
         q = q.offset(offset)
     if limit is not None:
@@ -11331,17 +11932,31 @@ def update_lifecycle_event(
 def list_exit_requests(
     db: Session, company_id: uuid.UUID, limit: int | None = None, offset: int = 0,
     visible_ids: "set[uuid.UUID] | None" = None,
+    cursor: str | None = None,
+    exit_request_id: uuid.UUID | None = None,
 ) -> list[dict]:
     """One dict per exit request with its employee, checklist items (keyed
-    by task name) and final settlement, for People > Offboarding."""
+    by task name) and final settlement, for People > Offboarding.
+
+    Newest exit first by sort_date = COALESCE(last_working_day,
+    resignation_date) (never NULL, so it can carry a keyset cursor), id DESC
+    tie-breaker. cursor = encode_cursor(sort_date, id) of the previous
+    page's last row; exit_request_id narrows to that one request (a
+    notification's deep link into a later page)."""
+    sort_date = func.coalesce(models.ExitRequestModel.last_working_day, models.ExitRequestModel.resignation_date)
     q = (
         select(models.ExitRequestModel, models.Employee)
         .join(models.Employee, models.Employee.id == models.ExitRequestModel.employee_id)
         .where(models.Employee.company_id == company_id)
-        .order_by(models.ExitRequestModel.last_working_day.desc(), models.ExitRequestModel.id)
+        .order_by(sort_date.desc(), models.ExitRequestModel.id.desc())
     )
     if visible_ids is not None:  # H-03: the caller's People visibility
         q = q.where(models.Employee.id.in_(list(visible_ids)))
+    if exit_request_id is not None:
+        q = q.where(models.ExitRequestModel.id == exit_request_id)
+    if cursor:
+        last_date, last_id = decode_date_cursor(cursor)
+        q = q.where(tuple_(sort_date, models.ExitRequestModel.id) < tuple_(last_date, last_id))
     if offset:
         q = q.offset(offset)
     if limit is not None:
@@ -11377,6 +11992,7 @@ def list_exit_requests(
                 "employee_id": e.employee_id,
                 "last_working_day": e.last_working_day,
                 "resignation_date": e.resignation_date,
+                "sort_date": e.last_working_day or e.resignation_date,
                 "final_settlement_review": tasks.get("Final settlement review", "pending"),
                 "access_revocation": tasks.get("Access revocation", "pending"),
                 "knowledge_transfer": tasks.get("Knowledge transfer", "pending"),
@@ -11450,14 +12066,15 @@ def get_exit_request_visible_ids(db: Session, user: models.User) -> set[uuid.UUI
 
 def list_exit_request_records(
     db: Session, company_id: uuid.UUID, limit: int | None = None, offset: int = 0,
-    visible_ids: "set[uuid.UUID] | None" = None,
+    visible_ids: "set[uuid.UUID] | None" = None, status: str | None = None,
 ) -> list[models.ExitRequestModel]:
     """Every exit request row (any status) for the Approvals inbox --
     unlike list_exit_requests (the Offboarding tab's joined reporting view,
     which has no id/status), this returns the raw domain rows the inbox
     needs to decide on. Same unscoped-by-visibility shape as
     list_hiring_requisitions -- the frontend narrows to pending + the
-    caller's own reporting chain, same as every other doctype there."""
+    caller's own reporting chain, same as every other doctype there.
+    status: only rows with this raw status (e.g. 'pending')."""
     q = (
         select(models.ExitRequestModel)
         .join(models.Employee, models.Employee.id == models.ExitRequestModel.employee_id)
@@ -11466,6 +12083,9 @@ def list_exit_request_records(
     )
     if visible_ids is not None:
         q = q.where(models.ExitRequestModel.employee_id.in_(list(visible_ids)))
+    if status is not None:
+        q = q.where(models.ExitRequestModel.status == status)
+    q = refine_list_query(q, models.ExitRequestModel)
     if offset:
         q = q.offset(offset)
     if limit is not None:
@@ -11491,13 +12111,29 @@ def get_exit_request_for_update(
     )
 
 
+# Unscheduled interviews sort as if scheduled at the end of time, so they
+# stay first in the DESC order (Postgres DESC = NULLS FIRST) and the keyset
+# cursor never has to compare a NULL.
+_INTERVIEW_UNSCHEDULED_SORT = datetime.datetime(9999, 12, 31, tzinfo=datetime.timezone.utc)
+
+
+def interview_sort_key(interview: models.Interview) -> str:
+    """The list_interviews cursor key for this row."""
+    return (interview.scheduled_at or _INTERVIEW_UNSCHEDULED_SORT).isoformat()
+
+
 def list_interviews(
     db: Session,
     company_id: uuid.UUID,
     limit: int | None = None,
     offset: int = 0,
     interviewer_id: uuid.UUID | None = None,
+    cursor: str | None = None,
 ) -> list[models.Interview]:
+    """Newest scheduled_at first, unscheduled (NULL) ones on top as before
+    (id DESC tie-breaker). cursor: encode_cursor(interview_sort_key(i), id)
+    of the previous page's last row; raises InvalidCursor."""
+    sort_col = func.coalesce(models.Interview.scheduled_at, _INTERVIEW_UNSCHEDULED_SORT)
     q = (
         select(models.Interview)
         .join(models.JobApplication, models.JobApplication.id == models.Interview.application_id)
@@ -11508,10 +12144,17 @@ def list_interviews(
             selectinload(models.Interview.interviewer),
         )
         .where(models.JobOpening.company_id == company_id)
-        .order_by(models.Interview.scheduled_at.desc(), models.Interview.id)
     )
     if interviewer_id is not None:
         q = q.where(models.Interview.interviewer_id == interviewer_id)
+    if cursor:
+        key, last_id = decode_cursor(cursor)
+        try:
+            last_at = datetime.datetime.fromisoformat(key)
+        except ValueError as exc:
+            raise InvalidCursor("Invalid pagination cursor") from exc
+        q = q.where(tuple_(sort_col, models.Interview.id) < tuple_(last_at, last_id))
+    q = q.order_by(sort_col.desc(), models.Interview.id.desc())
     if offset:
         q = q.offset(offset)
     if limit is not None:
@@ -11650,6 +12293,9 @@ def list_candidate_pipeline(db: Session, company_id: uuid.UUID) -> dict[str, lis
     same column order the frontend's kanban board renders."""
     applications = db.scalars(
         select(models.JobApplication)
+        # Candidate + opening for every card in one query each (were lazy-
+        # loaded twice per application).
+        .options(selectinload(models.JobApplication.candidate), selectinload(models.JobApplication.opening))
         .join(models.Candidate, models.Candidate.id == models.JobApplication.candidate_id)
         .where(models.Candidate.company_id == company_id)
     ).all()
@@ -11704,15 +12350,31 @@ def normalize_offer_status(status: str) -> str:
 
 
 def list_offers(
-    db: Session, company_id: uuid.UUID, limit: int | None = None, offset: int = 0
+    db: Session, company_id: uuid.UUID, limit: int | None = None, offset: int = 0,
+    cursor: str | None = None,
 ) -> list[dict]:
+    """Newest offer_date first (id DESC tie-breaker). cursor: keyset cursor
+    encode_cursor(offer_date, id) of the previous page's last row (each
+    dict carries its offer_date for that; OfferOut drops it); raises
+    InvalidCursor."""
     q = (
         select(models.Offer)
+        # Application -> candidate / opening once for the list (lazy-loaded
+        # per offer before).
+        .options(selectinload(models.Offer.application).selectinload(models.JobApplication.candidate),
+                 selectinload(models.Offer.application).selectinload(models.JobApplication.opening))
         .join(models.JobApplication, models.JobApplication.id == models.Offer.application_id)
         .join(models.Candidate, models.Candidate.id == models.JobApplication.candidate_id)
         .where(models.Candidate.company_id == company_id)
-        .order_by(models.Offer.offer_date.desc(), models.Offer.id)
     )
+    if cursor:
+        key, last_id = decode_cursor(cursor)
+        try:
+            last_date = datetime.date.fromisoformat(key)
+        except ValueError as exc:
+            raise InvalidCursor("Invalid pagination cursor") from exc
+        q = q.where(tuple_(models.Offer.offer_date, models.Offer.id) < tuple_(last_date, last_id))
+    q = q.order_by(models.Offer.offer_date.desc(), models.Offer.id.desc())
     if offset:
         q = q.offset(offset)
     if limit is not None:
@@ -11731,6 +12393,7 @@ def list_offers(
             # Offer (else opening) employment type, e.g. "intern" -- lets
             # Documents > Templates list Intern offers first for previews.
             "employment_type": offer.employment_type or offer.application.opening.employment_type or "",
+            "offer_date": offer.offer_date,  # cursor key only (not in OfferOut)
         }
         for offer in offers
     ]
@@ -11869,8 +12532,8 @@ def update_offer_letter_html_template_by_id(
     return row
 
 
-def delete_offer_letter_html_template(db: Session, company_id: uuid.UUID, template_id: uuid.UUID) -> None:
-    _delete_html_template(db, models.OfferLetterHtmlTemplate, company_id, template_id)
+def delete_offer_letter_html_template(db: Session, company_id: uuid.UUID, template_id: uuid.UUID, reason: str | None = None) -> None:
+    _delete_html_template(db, models.OfferLetterHtmlTemplate, company_id, template_id, reason=reason)
 
 
 def activate_offer_letter_html_template(db: Session, company_id: uuid.UUID, template_id: uuid.UUID) -> models.OfferLetterHtmlTemplate:
@@ -11944,14 +12607,49 @@ def record_interview_outcome(
 # ---------------------------------------------------------------------------
 
 
+def _like_pattern(text: str | None) -> str | None:
+    """'%text%' with LIKE wildcards escaped (use with escape='\\\\'); None
+    when the search text is blank."""
+    cleaned = " ".join((text or "").split())
+    return f"%{escape_like(cleaned)}%" if cleaned else None
+
+
 def list_okrs(
-    db: Session, company_id: uuid.UUID, limit: int | None = None, offset: int = 0
+    db: Session, company_id: uuid.UUID, limit: int | None = None, offset: int = 0,
+    cursor: str | None = None, search: str | None = None, level: str | None = None,
+    owner_employee_id: uuid.UUID | None = None, status: str | None = None,
 ) -> list[models.CompanyOkr]:
+    """OKRs ordered by id (the table has no date column). cursor: keyset
+    cursor encode_cursor("", id) of the previous page's last row (Perf
+    Guide s2); raises InvalidCursor. Optional search (title / owner name),
+    level and owner filters always stay inside the company."""
     q = (
         select(models.CompanyOkr)
         .where(models.CompanyOkr.company_id == company_id)
         .order_by(models.CompanyOkr.id)
     )
+    pat = _like_pattern(search)
+    if pat:
+        q = q.where(or_(
+            models.CompanyOkr.title.ilike(pat, escape="\\"),
+            models.CompanyOkr.owner_name.ilike(pat, escape="\\"),
+        ))
+    if level and level.strip():
+        q = q.where(func.lower(models.CompanyOkr.level) == level.strip().lower())
+    if owner_employee_id is not None:
+        q = q.where(models.CompanyOkr.owner_employee_id == owner_employee_id)
+    # Status is derived from progress (the table has no status column).
+    st = (status or "").strip().lower()
+    prog = models.CompanyOkr.progress_pct
+    if st == "completed":
+        q = q.where(prog >= 100)
+    elif st == "not_started":
+        q = q.where(prog <= 0)
+    elif st == "in_progress":
+        q = q.where(prog > 0, prog < 100)
+    if cursor:
+        _key, last_id = decode_cursor(cursor)
+        q = q.where(models.CompanyOkr.id > last_id)
     if offset:
         q = q.offset(offset)
     if limit is not None:
@@ -12010,10 +12708,16 @@ def create_review_cycle(
     return cycle
 
 
-def list_training_courses(db: Session, company_id: uuid.UUID) -> list[models.TrainingCourse]:
-    return db.scalars(
-        select(models.TrainingCourse).where(models.TrainingCourse.company_id == company_id)
-    ).all()
+def list_training_courses(
+    db: Session, company_id: uuid.UUID, search: str | None = None, category: str | None = None,
+) -> list[models.TrainingCourse]:
+    q = select(models.TrainingCourse).where(models.TrainingCourse.company_id == company_id)
+    pat = _like_pattern(search)
+    if pat:
+        q = q.where(models.TrainingCourse.title.ilike(pat, escape="\\"))
+    if category and category.strip():
+        q = q.where(func.lower(func.coalesce(models.TrainingCourse.category, "General")) == category.strip().lower())
+    return db.scalars(q).all()
 
 
 def course_enrollment_stats(db: Session, course_ids: list[uuid.UUID]) -> dict[uuid.UUID, tuple[int, int]]:
@@ -12033,15 +12737,56 @@ def course_enrollment_stats(db: Session, course_ids: list[uuid.UUID]) -> dict[uu
     }
 
 
+CERTIFICATION_NO_EXPIRY_SORT = datetime.date(9999, 12, 31)
+CERTIFICATION_EXPIRY_ALERT_DAYS = 60
+
+
 def list_certifications(
-    db: Session, company_id: uuid.UUID, limit: int | None = None, offset: int = 0
+    db: Session, company_id: uuid.UUID, limit: int | None = None, offset: int = 0,
+    cursor: str | None = None, search: str | None = None, status: str | None = None,
 ) -> list[models.Certification]:
+    """Soonest expiry first (no expiry = last), id tie-breaker. cursor:
+    encode_cursor((expiry_date or CERTIFICATION_NO_EXPIRY_SORT).isoformat(), id)
+    of the previous page's last row; raises InvalidCursor. Optional search
+    (employee name/code, certification name, issuer) and status
+    (active | expiring_soon = within 90 days | expired)."""
+    sort_expiry = func.coalesce(models.Certification.expiry_date, CERTIFICATION_NO_EXPIRY_SORT)
     q = (
         select(models.Certification)
         .join(models.Employee, models.Employee.id == models.Certification.employee_id)
         .where(models.Employee.company_id == company_id)
-        .order_by(models.Certification.expiry_date, models.Certification.id)
+        .order_by(sort_expiry, models.Certification.id)
     )
+    pat = _like_pattern(search)
+    if pat:
+        q = q.where(or_(
+            models.Certification.name.ilike(pat, escape="\\"),
+            models.Certification.issuer.ilike(pat, escape="\\"),
+            models.Employee.employee_code.ilike(pat, escape="\\"),
+            employee_full_name_expr().ilike(pat, escape="\\"),
+        ))
+    st = (status or "").strip().lower().replace("-", "_")
+    if st:
+        today = datetime.date.today()
+        soon = today + datetime.timedelta(days=CERTIFICATION_EXPIRY_ALERT_DAYS)
+        exp = models.Certification.expiry_date
+        if st == "expired":
+            q = q.where(exp.is_not(None), exp < today)
+        elif st == "expiring_soon":
+            # Same rule as the app's "renewal due" badge: expires within the
+            # alert window, including certifications already expired.
+            q = q.where(exp.is_not(None), exp <= soon)
+        elif st == "valid":
+            q = q.where(or_(exp.is_(None), exp > soon))
+        elif st == "active":
+            q = q.where(or_(exp.is_(None), exp >= today))
+    if cursor:
+        key, last_id = decode_cursor(cursor)
+        try:
+            last_expiry = datetime.date.fromisoformat(key)
+        except ValueError as exc:
+            raise InvalidCursor("Invalid pagination cursor") from exc
+        q = q.where(tuple_(sort_expiry, models.Certification.id) > tuple_(last_expiry, last_id))
     if offset:
         q = q.offset(offset)
     if limit is not None:
@@ -12258,9 +13003,8 @@ def update_benefit_category(
     return category
 
 
-def delete_benefit_category(db: Session, category: models.BenefitCategory) -> None:
-    db.delete(category)
-    db.flush()
+def delete_benefit_category(db: Session, category: models.BenefitCategory, reason: str | None = None) -> None:
+    soft_delete.mark_deleted(db, category, reason)
 
 
 def list_benefit_category_items(
@@ -12300,9 +13044,8 @@ def update_benefit_category_item(
     return item
 
 
-def delete_benefit_category_item(db: Session, item: models.BenefitCategoryItem) -> None:
-    db.delete(item)
-    db.flush()
+def delete_benefit_category_item(db: Session, item: models.BenefitCategoryItem, reason: str | None = None) -> None:
+    soft_delete.mark_deleted(db, item, reason)
 
 
 def upsert_employee_benefits(
@@ -12349,14 +13092,65 @@ def upsert_employee_benefits(
     return benefits
 
 
+def asset_search_columns() -> tuple:
+    """The asset inventory columns the `q` search matches, in index order."""
+    item = models.AssetInventoryItem
+    return (item.asset_tag, item.asset_name, item.model, item.serial_number, item.asset_type)
+
+
+# The index expression of ix_asset_inv_search_trgm, verbatim as written in
+# db/2026_12_03_asset_search_trgm.sql (quotes doubled there inside format());
+# asset_search_expr() builds exactly this.
+ASSET_SEARCH_INDEX_SQL = (
+    "COALESCE(asset_tag, '') || ' ' || COALESCE(asset_name, '') || ' ' || COALESCE(model, '')"
+    " || ' ' || COALESCE(serial_number, '') || ' ' || COALESCE(asset_type, '')"
+)
+
+
+def asset_search_expr():
+    """ASSET_SEARCH_INDEX_SQL as a SQLAlchemy expression: every search column
+    COALESCEd and joined with ' ', built from IMMUTABLE functions only (not
+    concat_ws, which is STABLE) so the trigram index ix_asset_inv_search_trgm
+    (db/2026_12_03_asset_search_trgm.sql) can serve `ILIKE '%...%'` on it.
+    The index expression MUST stay identical (same columns, order and
+    separator) or the planner silently stops using it; tests compare the SQL
+    file and the live index against ASSET_SEARCH_INDEX_SQL."""
+    cols = asset_search_columns()
+    expr = func.coalesce(cols[0], "")
+    for col in cols[1:]:
+        expr = expr.op("||")(" ").op("||")(func.coalesce(col, ""))
+    return expr
+
+
 def list_asset_inventory(
-    db: Session, company_id: uuid.UUID, limit: int | None = None, offset: int = 0
+    db: Session, company_id: uuid.UUID, limit: int | None = None, offset: int = 0,
+    status: str | None = None, search: str | None = None, cursor: str | None = None,
 ) -> list[models.AssetInventoryItem]:
-    q = (
-        select(models.AssetInventoryItem)
-        .where(models.AssetInventoryItem.company_id == company_id)
-        .order_by(models.AssetInventoryItem.id)
-    )
+    """Asset inventory ordered by (asset_tag, id).
+
+    status: stored status key ('in_repair' also matches the legacy 'repair').
+    search: case-insensitive match on tag / name / model / serial / type.
+    cursor: keyset cursor from encode_cursor(asset_tag, id) of the previous
+    page's last row (Performance & Scalability Guide s2); raises
+    InvalidCursor when it can't be decoded."""
+    item = models.AssetInventoryItem
+    q = select(item).where(item.company_id == company_id)
+    if status:
+        q = q.where(item.status.in_(("in_repair", "repair")) if status == "in_repair" else item.status == status)
+    if search and search.strip():
+        pat = f"%{escape_like(search.strip())}%"
+        # Index-backed (Performance Guide s9 "slow search -> trigram"): the
+        # concatenation contains every column, so it matches whenever any
+        # column does -- the trigram index ix_asset_inv_search_trgm narrows
+        # the candidates, and the per-column OR (the original predicate)
+        # rechecks them, so a pattern spanning two columns ("AST-001 Dell")
+        # never adds a row. Results are exactly the old per-column ILIKE's.
+        q = q.where(asset_search_expr().ilike(pat, escape="\\"),
+                    or_(*(col.ilike(pat, escape="\\") for col in asset_search_columns())))
+    if cursor:
+        last_tag, last_id = decode_cursor(cursor)
+        q = q.where(tuple_(item.asset_tag, item.id) > tuple_(last_tag, last_id))
+    q = q.order_by(item.asset_tag, item.id)
     if offset:
         q = q.offset(offset)
     if limit is not None:
@@ -12436,24 +13230,68 @@ def get_asset_inventory_item(
     )
 
 
-def delete_asset_inventory_item(db: Session, item_id: uuid.UUID) -> bool:
+def delete_asset_inventory_item(db: Session, item_id: uuid.UUID, reason: str | None = None) -> bool:
+    """Soft delete. Same rule as before: an asset with assignment history stays
+    (ValueError -> the router's 409)."""
     asset = db.get(models.AssetInventoryItem, item_id)
-    if asset is None:
+    if asset is None or asset.deleted_at is not None:
         return False
-    db.delete(asset)
-    db.flush()
+    if db.scalar(select(func.count()).select_from(models.AssetAssignment)
+                 .where(models.AssetAssignment.asset_id == item_id)):
+        raise ValueError("This asset has assignment history and cannot be deleted.")
+    soft_delete.mark_deleted(db, asset, reason)
     return True
 
 
 def list_asset_assignments(
-    db: Session, company_id: uuid.UUID, limit: int | None = None, offset: int = 0
+    db: Session, company_id: uuid.UUID, limit: int | None = None, offset: int = 0,
+    active: bool = False, returned: bool = False, employee_id: uuid.UUID | None = None,
+    cursor: str | None = None, search: str | None = None, status: str | None = None,
 ) -> list[models.AssetAssignment]:
+    """Asset assignments, newest first.
+
+    active:   not returned yet (at most one per asset -- bounded).
+    returned: returned ones (the Asset Returns log), ordered by
+              (returned_on, id) DESC; otherwise (assigned_on, id) DESC.
+    cursor:   keyset cursor from encode_cursor(<that date>, id) of the
+              previous page's last row; raises InvalidCursor."""
+    aa = models.AssetAssignment
+    sort_col = aa.returned_on if returned else aa.assigned_on
     q = (
-        select(models.AssetAssignment)
-        .join(models.AssetInventoryItem, models.AssetInventoryItem.id == models.AssetAssignment.asset_id)
+        select(aa)
+        # Asset + employee once for the list (lazy-loaded per row before).
+        .options(selectinload(aa.asset), selectinload(aa.employee))
+        .join(models.AssetInventoryItem, models.AssetInventoryItem.id == aa.asset_id)
         .where(models.AssetInventoryItem.company_id == company_id)
-        .order_by(models.AssetAssignment.assigned_on.desc(), models.AssetAssignment.id)
     )
+    if active:
+        q = q.where(aa.returned_on.is_(None))
+    if returned:
+        q = q.where(aa.returned_on.is_not(None))
+    if employee_id is not None:
+        q = q.where(aa.employee_id == employee_id)
+    if status and status.strip():
+        # 'active' = not returned yet, 'returned' = handed back; anything
+        # else matches nothing.
+        st = status.strip().lower()
+        q = q.where(aa.returned_on.is_(None) if st == "active"
+                    else aa.returned_on.is_not(None) if st == "returned" else literal(False))
+    pat = search_pattern(search)
+    if pat is not None:
+        item = models.AssetInventoryItem
+        q = q.where(or_(
+            aa.employee_id.in_(employee_search_ids(search)),
+            item.asset_tag.ilike(pat, escape="\\"),
+            item.asset_name.ilike(pat, escape="\\"),
+        ))
+    if cursor:
+        key, last_id = decode_cursor(cursor)
+        try:
+            last_date = datetime.date.fromisoformat(key)
+        except ValueError as exc:
+            raise InvalidCursor("Invalid pagination cursor") from exc
+        q = q.where(tuple_(sort_col, aa.id) < tuple_(last_date, last_id))
+    q = q.order_by(sort_col.desc(), aa.id.desc())
     if offset:
         q = q.offset(offset)
     if limit is not None:
@@ -12488,14 +13326,19 @@ def get_asset_assignment_for_update(
 
 
 def list_policy_documents(
-    db: Session, company_id: uuid.UUID, doc_kind: str
+    db: Session, company_id: uuid.UUID, doc_kind: str, search: str | None = None,
 ) -> list[models.PolicyDocument]:
-    return db.scalars(
-        select(models.PolicyDocument).where(
-            models.PolicyDocument.company_id == company_id,
-            models.PolicyDocument.doc_kind == doc_kind,
-        )
-    ).all()
+    q = select(models.PolicyDocument).where(
+        models.PolicyDocument.company_id == company_id,
+        models.PolicyDocument.doc_kind == doc_kind,
+    )
+    pat = _like_pattern(search)
+    if pat:
+        q = q.where(or_(
+            models.PolicyDocument.name.ilike(pat, escape="\\"),
+            models.PolicyDocument.version.ilike(pat, escape="\\"),
+        ))
+    return db.scalars(q).all()
 
 
 def create_document_record(
@@ -12541,17 +13384,44 @@ def list_document_records(
     employee_ids: list[uuid.UUID] | None = None,
     limit: int | None = None,
     offset: int = 0,
+    cursor: str | None = None,
+    search: str | None = None,
+    document_type: str | None = None,
+    status: str | None = None,
 ) -> list[models.DocumentRecord]:
     """Returns document records scoped to employee_ids when provided (RBAC
-    enforcement); None means unrestricted (admin callers)."""
+    enforcement); None means unrestricted (admin callers). Newest
+    (uploaded_on, id) first; `cursor` is encode_cursor(uploaded_on, id) of
+    the previous page's last row (raises InvalidCursor). Optional search
+    (employee name/code, document type), document_type and status are
+    ANDed on top of the company + employee_ids scope."""
+    dr = models.DocumentRecord
     q = (
-        select(models.DocumentRecord)
-        .join(models.Employee, models.Employee.id == models.DocumentRecord.employee_id)
+        select(dr)
+        .join(models.Employee, models.Employee.id == dr.employee_id)
         .where(models.Employee.company_id == company_id)
     )
     if employee_ids is not None:
-        q = q.where(models.DocumentRecord.employee_id.in_(employee_ids))
-    q = q.order_by(models.DocumentRecord.uploaded_on.desc(), models.DocumentRecord.id)
+        q = q.where(dr.employee_id.in_(employee_ids))
+    pat = _like_pattern(search)
+    if pat:
+        q = q.where(or_(
+            dr.document_type.ilike(pat, escape="\\"),
+            models.Employee.employee_code.ilike(pat, escape="\\"),
+            employee_full_name_expr().ilike(pat, escape="\\"),
+        ))
+    if document_type and document_type.strip():
+        q = q.where(func.lower(dr.document_type) == document_type.strip().lower())
+    if status and status.strip():
+        q = q.where(func.lower(dr.status) == status.strip().lower())
+    if cursor:
+        key, last_id = decode_cursor(cursor)
+        try:
+            last_date = datetime.date.fromisoformat(key)
+        except ValueError as exc:
+            raise InvalidCursor("Invalid pagination cursor") from exc
+        q = q.where(tuple_(dr.uploaded_on, dr.id) < tuple_(last_date, last_id))
+    q = q.order_by(dr.uploaded_on.desc(), dr.id.desc())
     if offset:
         q = q.offset(offset)
     if limit is not None:
@@ -12570,16 +13440,12 @@ def get_document_record(
     )
 
 
-def delete_document_record(db: Session, document_id: uuid.UUID) -> None:
+def delete_document_record(db: Session, document_id: uuid.UUID, reason: str | None = None) -> None:
+    """Soft delete; the stored file is kept (removed only by the later retention purge)."""
     record = db.get(models.DocumentRecord, document_id)
     if record is None:
         return
-    if record.file_url:
-        from .storage import delete_uploaded_file
-
-        delete_uploaded_file(record.file_url)
-    db.delete(record)
-    db.flush()
+    soft_delete.mark_deleted(db, record, reason)
 
 
 def create_policy_document(
@@ -12628,16 +13494,12 @@ def get_policy_document(
     )
 
 
-def delete_policy_document(db: Session, document_id: uuid.UUID) -> None:
-    """Sibling of delete_document_record -- same file-cleanup pattern."""
+def delete_policy_document(db: Session, document_id: uuid.UUID, reason: str | None = None) -> None:
+    """Soft delete; the uploaded file is kept so the template can be restored."""
     document = db.get(models.PolicyDocument, document_id)
     if document is None:
         return
-    if document.file_url:
-        from .storage import delete_uploaded_file
-
-        delete_uploaded_file(document.file_url)
-    db.delete(document)
+    soft_delete.mark_deleted(db, document, reason)
 
 
 # ---------------------------------------------------------------------------
@@ -12702,7 +13564,12 @@ def list_projects(
     employee_id: uuid.UUID | None = None,
     limit: int | None = None,
     offset: int = 0,
+    search: str | None = None,
+    cursor: str | None = None,
 ) -> list[models.Project]:
+    """Ordered by (name, id). `search` matches name/code (ILIKE, wildcards
+    escaped); `cursor` (encode_cursor(name, id) of the previous page's last
+    row) continues after that row -- keyset paging for All Projects."""
     q = (
         select(models.Project)
         .options(
@@ -12724,7 +13591,16 @@ def list_projects(
     )
     if employee_id is not None:
         q = q.where(_assigned_to_employee(employee_id))
-    q = q.order_by(models.Project.id)
+    if search and search.strip():
+        pat = f"%{escape_like(search.strip())}%"
+        q = q.where(or_(
+            models.Project.name.ilike(pat, escape="\\"),
+            models.Project.code.ilike(pat, escape="\\"),
+        ))
+    if cursor:
+        last_name, last_id = decode_cursor(cursor)
+        q = q.where(tuple_(models.Project.name, models.Project.id) > tuple_(last_name, last_id))
+    q = q.order_by(models.Project.name, models.Project.id)
     if offset:
         q = q.offset(offset)
     if limit is not None:
@@ -12948,15 +13824,14 @@ def set_project_team_lead(
     )
 
 
-def delete_project_allocation(db: Session, allocation_id: uuid.UUID) -> bool:
+def delete_project_allocation(db: Session, allocation_id: uuid.UUID, reason: str | None = None) -> bool:
     """Edit Project > Team Members > remove. Returns False (no-op) if the
     allocation is already gone -- lets the router 404 cleanly instead of
     erroring on a stale id."""
     allocation = db.get(models.ProjectAllocation, allocation_id)
     if allocation is None:
         return False
-    db.delete(allocation)
-    db.flush()
+    soft_delete.mark_deleted(db, allocation, reason)
     return True
 
 
@@ -13519,7 +14394,13 @@ def list_work_entries(
     to_date: datetime.date | None = None,
     limit: int | None = None,
     offset: int = 0,
+    billable: bool | None = None,
+    cursor: str | None = None,
 ) -> list[models.WorkEntry]:
+    """Newest entry_date first (id DESC tie-breaker). billable: only
+    billable / non-billable entries; cursor: encode_cursor(entry_date, id)
+    of the previous page's last row (Performance & Scalability Guide s2) --
+    raises InvalidCursor."""
     q = (
         select(models.WorkEntry)
         .join(models.Project, models.Project.id == models.WorkEntry.project_id)
@@ -13561,12 +14442,109 @@ def list_work_entries(
         q = q.where(models.WorkEntry.entry_date >= from_date)
     if to_date is not None:
         q = q.where(models.WorkEntry.entry_date <= to_date)
-    q = q.order_by(models.WorkEntry.entry_date.desc(), models.WorkEntry.id)
+    if billable is not None:
+        q = q.where(models.WorkEntry.is_billable.is_(billable))
+    if cursor:
+        last_date, last_id = decode_keyset_cursor(cursor, datetime.date.fromisoformat)
+        q = q.where(tuple_(models.WorkEntry.entry_date, models.WorkEntry.id) < tuple_(last_date, last_id))
+    q = q.order_by(models.WorkEntry.entry_date.desc(), models.WorkEntry.id.desc())
     if offset:
         q = q.offset(offset)
     if limit is not None:
         q = q.limit(limit)
     return db.scalars(q).all()
+
+
+def _work_entry_scope(q, company_id, status, employee_ids, from_date, to_date, billable):
+    """The same rows list_work_entries returns (inner joins on Project and
+    Timesheet, company + visibility + filters), for the aggregates below."""
+    q = (q.join(models.Project, models.Project.id == models.WorkEntry.project_id)
+         .join(models.Timesheet, models.Timesheet.id == models.WorkEntry.timesheet_id)
+         .where(models.Project.company_id == company_id))
+    if status is not None:
+        q = q.where(models.WorkEntry.status == status)
+    if employee_ids is not None:
+        q = q.where(models.Timesheet.employee_id.in_(employee_ids))
+    if from_date is not None:
+        q = q.where(models.WorkEntry.entry_date >= from_date)
+    if to_date is not None:
+        q = q.where(models.WorkEntry.entry_date <= to_date)
+    if billable is not None:
+        q = q.where(models.WorkEntry.is_billable.is_(billable))
+    return q
+
+
+def work_entry_totals(
+    db: Session,
+    company_id: uuid.UUID,
+    status: str | None = None,
+    employee_ids: list[uuid.UUID] | None = None,
+    from_date: datetime.date | None = None,
+    to_date: datetime.date | None = None,
+    billable: bool | None = None,
+) -> dict:
+    """Entry count and hours (total / billable / non-billable) over every
+    entry list_work_entries would return for the same filters -- figures
+    shown above a paged list come from here, never from a partial page."""
+    WE = models.WorkEntry
+    q = _work_entry_scope(
+        select(func.count(WE.id), func.coalesce(func.sum(WE.hours), 0),
+               func.coalesce(func.sum(WE.hours).filter(WE.is_billable.is_(True)), 0)),
+        company_id, status, employee_ids, from_date, to_date, billable)
+    n, hours, billable_hours = db.execute(q).one()
+    return {"count": int(n), "hours": float(hours), "billable_hours": float(billable_hours),
+            "non_billable_hours": float(hours) - float(billable_hours)}
+
+
+def work_entry_rollup(
+    db: Session,
+    company_id: uuid.UUID,
+    monthly: bool = False,
+    employee_ids: list[uuid.UUID] | None = None,
+    limit: int | None = None,
+    cursor: str | None = None,
+) -> list[dict]:
+    """Per-employee, per-day (or per-month) totals of work entries for the
+    Timesheets tab's Daily / Monthly views, ordered newest period first,
+    then employee display name, then employee id -- exactly the order the
+    screen shows, so rows never move between pages. cursor:
+    work_entry_rollup_cursor(row) of the previous page's last row (keyset on
+    that order) -- raises InvalidCursor."""
+    WE, TS = models.WorkEntry, models.Timesheet
+    from sqlalchemy import Date as sa_Date
+    period = (sa_cast(func.date_trunc("month", WE.entry_date), sa_Date) if monthly
+              else WE.entry_date).label("period")
+    name = employee_full_name_expr().label("employee_name")
+    q = _work_entry_scope(
+        select(TS.employee_id, period, name,
+               func.coalesce(func.sum(WE.hours), 0),
+               func.coalesce(func.sum(WE.hours).filter(WE.is_billable.is_(True)), 0),
+               func.coalesce(func.sum(WE.hours).filter(WE.is_other_project.is_(True)), 0),
+               func.count(WE.id), func.array_agg(func.distinct(WE.status))),
+        company_id, None, employee_ids, None, None, None,
+    ).join(models.Employee, models.Employee.id == TS.employee_id).group_by(TS.employee_id, period, name)
+    if cursor:
+        def parse(key: str):
+            p, n = json.loads(key)
+            return datetime.date.fromisoformat(p), str(n)
+        (last_period, last_name), last_emp = decode_keyset_cursor(cursor, parse)
+        # period DESC, then (name, id) ASC within the same period.
+        q = q.having(or_(period < last_period,
+                         and_(period == last_period, tuple_(name, TS.employee_id) > tuple_(last_name, last_emp))))
+    q = q.order_by(period.desc(), name.asc(), TS.employee_id.asc())
+    if limit is not None:
+        q = q.limit(limit)
+    return [
+        {"employee_id": emp_id, "employee_name": emp_name or "—", "period": per, "_sort_name": emp_name or "",
+         "total_hours": float(total), "billable_hours": float(bill), "other_hours": float(other),
+         "entry_count": int(n), "statuses": sorted(s for s in (statuses or []) if s)}
+        for emp_id, per, emp_name, total, bill, other, n, statuses in db.execute(q).all()
+    ]
+
+
+def work_entry_rollup_cursor(row: dict) -> str:
+    """Keyset cursor after a work_entry_rollup row (period, name, id)."""
+    return encode_cursor(json.dumps([row["period"].isoformat(), row["_sort_name"]]), row["employee_id"])
 
 
 def get_work_entry_for_update(
@@ -13615,7 +14593,18 @@ def list_overtime_requests(
     employee_ids: list[uuid.UUID] | None = None,
     limit: int | None = None,
     offset: int = 0,
+    statuses: Iterable[str] | None = None,
+    cursor: str | None = None,
+    session_states: Iterable[str] | None = None,
+    request_id: uuid.UUID | None = None,
+    search: str | None = None,
+    from_date: datetime.date | None = None,
+    to_date: datetime.date | None = None,
 ) -> list[models.OvertimeRequest]:
+    """Newest created_at first (id DESC tie-breaker). statuses: any of
+    these raw statuses; cursor: encode_cursor(created_at, id) of the
+    previous page's last row (Performance & Scalability Guide s2) --
+    raises InvalidCursor."""
     q = (
         select(models.OvertimeRequest)
         .join(models.Employee, models.Employee.id == models.OvertimeRequest.employee_id)
@@ -13623,7 +14612,22 @@ def list_overtime_requests(
     )
     if employee_ids is not None:
         q = q.where(models.OvertimeRequest.employee_id.in_(employee_ids))
-    q = q.order_by(models.OvertimeRequest.created_at.desc(), models.OvertimeRequest.id)
+    if statuses is not None:
+        q = q.where(models.OvertimeRequest.status.in_(list(statuses)))
+    if session_states is not None:
+        q = q.where(models.OvertimeRequest.session_status.in_(list(session_states)))
+    if request_id is not None:
+        q = q.where(models.OvertimeRequest.id == request_id)
+    if from_date is not None:
+        q = q.where(models.OvertimeRequest.work_date >= from_date)
+    if to_date is not None:
+        q = q.where(models.OvertimeRequest.work_date <= to_date)
+    q = _employee_search_clause(q, search)  # Employee is already joined
+    if cursor:
+        last_at, last_id = decode_keyset_cursor(cursor, datetime.datetime.fromisoformat)
+        q = q.where(tuple_(models.OvertimeRequest.created_at, models.OvertimeRequest.id) < tuple_(last_at, last_id))
+    q = q.order_by(models.OvertimeRequest.created_at.desc(), models.OvertimeRequest.id.desc())
+    q = refine_list_query(q, models.OvertimeRequest)
     if offset:
         q = q.offset(offset)
     if limit is not None:
@@ -13860,6 +14864,7 @@ def list_timesheets(
     to_date: datetime.date | None = None,
     limit: int | None = None,
     offset: int = 0,
+    cursor: str | None = None,
 ) -> list[models.Timesheet]:
     q = (
         select(models.Timesheet)
@@ -13878,7 +14883,12 @@ def list_timesheets(
         q = q.where(models.Timesheet.week_start >= from_date - datetime.timedelta(days=6))
     if to_date is not None:
         q = q.where(models.Timesheet.week_start <= to_date)
-    q = q.order_by(models.Timesheet.week_start.desc(), models.Timesheet.id)
+    if cursor:
+        # Keyset paging (Performance & Scalability Guide s2): rows after the
+        # previous page's last (week_start, id); raises InvalidCursor.
+        last_date, last_id = decode_keyset_cursor(cursor, datetime.date.fromisoformat)
+        q = q.where(tuple_(models.Timesheet.week_start, models.Timesheet.id) < tuple_(last_date, last_id))
+    q = q.order_by(models.Timesheet.week_start.desc(), models.Timesheet.id.desc())
     if offset:
         q = q.offset(offset)
     if limit is not None:
@@ -13921,14 +14931,26 @@ def create_salary_revision_request(
 
 
 def list_salary_revision_requests(
-    db: Session, company_id: uuid.UUID, limit: int | None = None, offset: int = 0
+    db: Session, company_id: uuid.UUID, limit: int | None = None, offset: int = 0,
+    employee_id: uuid.UUID | None | object = ...,
+    cursor: str | None = None,
+    status: str | None = None,
 ) -> list[models.SalaryRevisionRequest]:
+    """[employee_id] given: only that employee's requests (None = none).
+    cursor: see _after_id_cursor (order is id ASC). status: only rows with
+    this raw status (e.g. 'pending')."""
     q = (
         select(models.SalaryRevisionRequest)
         .join(models.Employee, models.Employee.id == models.SalaryRevisionRequest.employee_id)
         .where(models.Employee.company_id == company_id)
         .order_by(models.SalaryRevisionRequest.id)
     )
+    if employee_id is not ...:
+        q = q.where(models.SalaryRevisionRequest.employee_id == employee_id)
+    if status is not None:
+        q = q.where(models.SalaryRevisionRequest.status == status)
+    q = _after_id_cursor(q, models.SalaryRevisionRequest.id, cursor)
+    q = refine_list_query(q, models.SalaryRevisionRequest)
     if offset:
         q = q.offset(offset)
     if limit is not None:
@@ -13962,14 +14984,28 @@ def create_asset_request(
 
 
 def list_asset_requests(
-    db: Session, company_id: uuid.UUID, limit: int | None = None, offset: int = 0
+    db: Session, company_id: uuid.UUID, limit: int | None = None, offset: int = 0,
+    open_only: bool = False, history: bool = False, cursor: str | None = None,
 ) -> list[models.AssetRequestModel]:
+    """Asset requests ordered by id (the table has no creation timestamp).
+    open_only: 'pending' only; history: every other status. cursor:
+    encode_cursor('', id) of the previous page's last row (keyset on id;
+    raises InvalidCursor)."""
+    ar = models.AssetRequestModel
     q = (
-        select(models.AssetRequestModel)
-        .join(models.Employee, models.Employee.id == models.AssetRequestModel.employee_id)
+        select(ar)
+        .join(models.Employee, models.Employee.id == ar.employee_id)
         .where(models.Employee.company_id == company_id)
-        .order_by(models.AssetRequestModel.id)
     )
+    if open_only:
+        q = q.where(ar.status == "pending")
+    if history:
+        q = q.where(ar.status != "pending")
+    if cursor:
+        _key, last_id = decode_cursor(cursor)
+        q = q.where(ar.id > last_id)
+    q = q.order_by(ar.id)
+    q = refine_list_query(q, ar)
     if offset:
         q = q.offset(offset)
     if limit is not None:
@@ -14046,19 +15082,64 @@ def asset_recovery_deduction_out(
     }
 
 
+_RECOVERY_EPOCH = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
+
+
+def _recovery_deduction_sort_key():
+    return func.coalesce(models.AssetRecoveryDeduction.created_at, _RECOVERY_EPOCH)
+
+
+def asset_recovery_deduction_cursor(deduction: models.AssetRecoveryDeduction) -> str:
+    """Keyset cursor pointing after [deduction] (see list_asset_recovery_deductions)."""
+    return encode_cursor((deduction.created_at or _RECOVERY_EPOCH).isoformat(), deduction.id)
+
+
 def list_asset_recovery_deductions(
-    db: Session, company_id: uuid.UUID, employee_id: uuid.UUID | None = None
+    db: Session, company_id: uuid.UUID, employee_id: uuid.UUID | None = None,
+    limit: int | None = None, offset: int = 0,
+    open_only: bool = False, history: bool = False, cursor: str | None = None,
+    search: str | None = None, status: str | None = None,
 ) -> list[dict]:
     """Assets > Asset Recovery Deduction list -- the audit trail: every
     request regardless of status (pending/approved/rejected), each showing
-    whether/when it was actually applied to a payslip."""
-    q = select(models.AssetRecoveryDeduction).where(
-        models.AssetRecoveryDeduction.company_id == company_id
-    )
+    whether/when it was actually applied to a payslip.
+
+    open_only: only 'pending' (awaiting a decision); history: all others.
+    Newest first by (created_at, id); a NULL created_at sorts as the epoch.
+    cursor: asset_recovery_deduction_cursor() of the previous page's last
+    row; raises InvalidCursor."""
+    ard = models.AssetRecoveryDeduction
+    sort_key = _recovery_deduction_sort_key()
+    q = select(ard).where(ard.company_id == company_id)
     if employee_id is not None:
-        q = q.where(models.AssetRecoveryDeduction.employee_id == employee_id)
-    q = q.order_by(models.AssetRecoveryDeduction.created_at.desc())
-    rows = db.scalars(q).all()
+        q = q.where(ard.employee_id == employee_id)
+    if open_only:
+        q = q.where(ard.status == "pending")
+    if history:
+        q = q.where(ard.status != "pending")
+    if status and status.strip():
+        q = q.where(ard.status == status.strip().lower())
+    pat = search_pattern(search)
+    if pat is not None:
+        item = models.AssetInventoryItem
+        q = q.where(or_(
+            ard.employee_id.in_(employee_search_ids(search)),
+            ard.asset_assignment_id.in_(
+                select(models.AssetAssignment.id)
+                .join(item, item.id == models.AssetAssignment.asset_id)
+                .where(item.company_id == company_id,
+                       or_(item.asset_tag.ilike(pat, escape="\\"), item.asset_name.ilike(pat, escape="\\")))
+            ),
+        ))
+    if cursor:
+        key, last_id = decode_cursor(cursor)
+        try:
+            last_at = datetime.datetime.fromisoformat(key)
+        except ValueError as exc:
+            raise InvalidCursor("Invalid pagination cursor") from exc
+        q = q.where(tuple_(sort_key, ard.id) < tuple_(last_at, last_id))
+    q = q.order_by(sort_key.desc(), ard.id.desc())
+    rows = db.scalars(q.limit(limit).offset(offset)).all()
     return [asset_recovery_deduction_out(db, r) for r in rows]
 
 
@@ -14127,7 +15208,12 @@ def list_hiring_requisitions(
     limit: int | None = None,
     offset: int = 0,
     requested_by: uuid.UUID | None = None,
+    status: list[str] | None = None,
+    cursor: str | None = None,
 ) -> list[models.HiringRequisition]:
+    """Ordered by id (as before). cursor: keyset cursor
+    encode_cursor("", id) of the previous page's last row; raises
+    InvalidCursor."""
     q = (
         select(models.HiringRequisition)
         .join(models.Employee, models.Employee.id == models.HiringRequisition.requested_by)
@@ -14136,6 +15222,12 @@ def list_hiring_requisitions(
     )
     if requested_by is not None:
         q = q.where(models.HiringRequisition.requested_by == requested_by)
+    if status:
+        q = q.where(models.HiringRequisition.status.in_(status))
+    if cursor:
+        _key, last_id = decode_cursor(cursor)
+        q = q.where(models.HiringRequisition.id > last_id)
+    q = refine_list_query(q, models.HiringRequisition)
     if offset:
         q = q.offset(offset)
     if limit is not None:
@@ -14343,14 +15435,27 @@ def create_recognition(
 
 
 def list_recognitions(
-    db: Session, company_id: uuid.UUID, limit: int | None = None, offset: int = 0
+    db: Session, company_id: uuid.UUID, limit: int | None = None, offset: int = 0,
+    cursor: str | None = None,
 ) -> list[models.Recognition]:
+    """Newest given_on first, id DESC tie-breaker. cursor:
+    encode_cursor(given_on, id) of the previous page's last row (Perf Guide
+    s2); raises InvalidCursor."""
     q = (
         select(models.Recognition)
         .join(models.Employee, models.Employee.id == models.Recognition.employee_id)
         .where(models.Employee.company_id == company_id)
-        .order_by(models.Recognition.given_on.desc(), models.Recognition.id)
+        .order_by(models.Recognition.given_on.desc(), models.Recognition.id.desc())
     )
+    if cursor:
+        key, last_id = decode_cursor(cursor)
+        try:
+            last_date = datetime.date.fromisoformat(key)
+        except ValueError as exc:
+            raise InvalidCursor("Invalid pagination cursor") from exc
+        q = q.where(
+            tuple_(models.Recognition.given_on, models.Recognition.id) < tuple_(last_date, last_id)
+        )
     if offset:
         q = q.offset(offset)
     if limit is not None:
@@ -14391,22 +15496,64 @@ def list_travel_requests(
     employee_ids: list[uuid.UUID] | None = None,
     limit: int | None = None,
     offset: int = 0,
+    statuses: Iterable[str] | None = None,
+    search: str | None = None,
+    cursor: str | None = None,
 ) -> list[models.TravelRequestModel]:
+    """Newest from_date first (id DESC tie-breaker). statuses: any of these
+    raw statuses; search: request no / purpose / destination / type /
+    employee name or code (case-insensitive substring); cursor: keyset
+    cursor encode_cursor(from_date, id) of the previous page's last row
+    (Performance & Scalability Guide s2) -- raises InvalidCursor."""
+    TR = models.TravelRequestModel
     q = (
-        select(models.TravelRequestModel)
-        .join(models.Employee, models.Employee.id == models.TravelRequestModel.employee_id)
+        select(TR)
+        # Itinerary / costing rows for the whole list in one query each (they
+        # were lazy-loaded twice per request).
+        .options(selectinload(TR.itinerary),
+                 selectinload(TR.costing))
+        .join(models.Employee, models.Employee.id == TR.employee_id)
         .where(models.Employee.company_id == company_id)
     )
     if status is not None:
-        q = q.where(models.TravelRequestModel.status == status)
+        q = q.where(TR.status == status)
+    if statuses is not None:
+        q = q.where(TR.status.in_(list(statuses)))
     if employee_ids is not None:
-        q = q.where(models.TravelRequestModel.employee_id.in_(employee_ids))
-    q = q.order_by(models.TravelRequestModel.from_date.desc(), models.TravelRequestModel.id)
+        q = q.where(TR.employee_id.in_(employee_ids))
+    if (search or "").strip():
+        pat = f"%{escape_like(' '.join(search.split()))}%"
+        q = q.where(or_(*(col.ilike(pat, escape="\\") for col in (
+            TR.request_no, TR.purpose, TR.destination, TR.travel_type,
+            models.Employee.employee_code, employee_full_name_expr()))))
+    if cursor:
+        last_date, last_id = decode_keyset_cursor(cursor, datetime.date.fromisoformat)
+        q = q.where(tuple_(TR.from_date, TR.id) < tuple_(last_date, last_id))
+    q = q.order_by(TR.from_date.desc(), TR.id.desc())
+    q = refine_list_query(q, TR)
     if offset:
         q = q.offset(offset)
     if limit is not None:
         q = q.limit(limit)
     return db.scalars(q).all()
+
+
+def travel_request_status_counts(
+    db: Session, company_id: uuid.UUID, employee_ids: list[uuid.UUID] | None = None,
+) -> dict[str, int]:
+    """{raw status: count} over every travel request list_travel_requests
+    would return for the same scope -- the Travel screen's status chips
+    count the whole list, not just the loaded page."""
+    TR = models.TravelRequestModel
+    q = (
+        select(TR.status, func.count())
+        .join(models.Employee, models.Employee.id == TR.employee_id)
+        .where(models.Employee.company_id == company_id)
+        .group_by(TR.status)
+    )
+    if employee_ids is not None:
+        q = q.where(TR.employee_id.in_(employee_ids))
+    return {status: int(n) for status, n in db.execute(q).all()}
 
 
 def get_travel_request_for_update(
@@ -14482,25 +15629,82 @@ def list_expense_claims(
     limit: int | None = None,
     offset: int = 0,
     drafts_of: uuid.UUID | None | object = ...,
+    statuses: Iterable[str] | None = None,
+    search: str | None = None,
+    cursor: str | None = None,
 ) -> list[models.ExpenseClaim]:
     """[drafts_of] given: drafts are listed only when they belong to that
-    employee (drafts are private until submitted); omitted = every draft."""
+    employee (drafts are private until submitted); omitted = every draft.
+    Newest claim_date first (id DESC tie-breaker). statuses: any of these
+    raw statuses; search: claim no / purpose (reference) / employee name or
+    code; cursor: encode_cursor(claim_date, id) of the previous page's last
+    row (Performance & Scalability Guide s2) -- raises InvalidCursor."""
+    EC = models.ExpenseClaim
     q = (
-        select(models.ExpenseClaim)
-        .options(selectinload(models.ExpenseClaim.lines))
-        .where(models.ExpenseClaim.company_id == company_id)
+        select(EC)
+        # Lines, taxes and advance links in one query each for the whole
+        # list (taxes / advances were lazy-loaded once per claim).
+        .options(selectinload(EC.lines), selectinload(EC.taxes),
+                 selectinload(EC.advances))
+        .where(EC.company_id == company_id)
     )
-    if employee_ids is not None:
-        q = q.where(models.ExpenseClaim.employee_id.in_(employee_ids))
-    if drafts_of is not ...:
-        q = q.where(or_(models.ExpenseClaim.status != "draft",
-                        models.ExpenseClaim.employee_id == drafts_of))
-    q = q.order_by(models.ExpenseClaim.claim_date.desc(), models.ExpenseClaim.id)
+    q = _expense_claim_scope(q, employee_ids, drafts_of)
+    if statuses is not None:
+        q = q.where(EC.status.in_(list(statuses)))
+    if (search or "").strip():
+        pat = f"%{escape_like(' '.join(search.split()))}%"
+        q = q.join(models.Employee, models.Employee.id == EC.employee_id).where(
+            or_(*(col.ilike(pat, escape="\\") for col in (
+                EC.claim_no, EC.purpose, models.Employee.employee_code, employee_full_name_expr()))))
+    if cursor:
+        last_date, last_id = decode_keyset_cursor(cursor, datetime.date.fromisoformat)
+        q = q.where(tuple_(EC.claim_date, EC.id) < tuple_(last_date, last_id))
+    q = q.order_by(EC.claim_date.desc(), EC.id.desc())
+    q = refine_list_query(q, EC)
     if offset:
         q = q.offset(offset)
     if limit is not None:
         q = q.limit(limit)
     return db.scalars(q).all()
+
+
+def _expense_claim_scope(q, employee_ids, drafts_of):
+    """The visibility part of list_expense_claims, shared with
+    expense_claim_summary so both always cover exactly the same claims."""
+    if employee_ids is not None:
+        q = q.where(models.ExpenseClaim.employee_id.in_(employee_ids))
+    if drafts_of is not ...:
+        q = q.where(or_(models.ExpenseClaim.status != "draft",
+                        models.ExpenseClaim.employee_id == drafts_of))
+    return q
+
+
+def expense_claim_summary(
+    db: Session,
+    company_id: uuid.UUID,
+    employee_ids: list[uuid.UUID] | None = None,
+    drafts_of: uuid.UUID | None | object = ...,
+) -> list[dict]:
+    """One row per (raw status, currency, own?) over every claim
+    list_expense_claims would return for the same scope: count and the sum
+    of net payable (total_amount). The Expense Reports tiles and status
+    chips total the whole list, never just the loaded page."""
+    EC = models.ExpenseClaim
+    # Always a real column expression (a bare FALSE literal is not allowed
+    # in GROUP BY).
+    mine = EC.employee_id == (drafts_of if drafts_of not in (..., None) else None)
+    mine = sa_case((mine, True), else_=False)
+    q = _expense_claim_scope(
+        select(EC.status, EC.currency_code, mine.label("mine"), func.count(),
+               func.coalesce(func.sum(EC.total_amount), 0))
+        .where(EC.company_id == company_id),
+        employee_ids, drafts_of,
+    ).group_by(EC.status, EC.currency_code, mine)
+    return [
+        {"status": status, "currency_code": currency or "INR", "mine": bool(is_mine),
+         "count": int(n), "amount": float(total or 0)}
+        for status, currency, is_mine, n, total in db.execute(q).all()
+    ]
 
 
 def get_expense_claim_for_update(db: Session, claim_id: uuid.UUID) -> models.ExpenseClaim | None:
@@ -14569,15 +15773,35 @@ def create_sprint(
     return sprint
 
 
+# Undated sprints sort first (as Postgres' DESC NULLS FIRST did) under a
+# real, comparable keyset value.
+_SPRINT_UNDATED = datetime.date(9999, 12, 31)
+
+
+def sprint_sort_key(sprint: "models.Sprint") -> datetime.date:
+    return sprint.planned_start_date or _SPRINT_UNDATED
+
+
 def list_sprints(
-    db: Session, company_id: uuid.UUID, limit: int | None = None, offset: int = 0
+    db: Session, company_id: uuid.UUID, limit: int | None = None, offset: int = 0,
+    cursor: str | None = None,
 ) -> list[models.Sprint]:
+    """Newest planned start first, keyset (start, id) DESC: `cursor` is
+    encode_cursor(sprint_sort_key(last).isoformat(), last.id)."""
+    sort_start = func.coalesce(models.Sprint.planned_start_date, _SPRINT_UNDATED)
     q = (
         select(models.Sprint)
         .join(models.Project, models.Project.id == models.Sprint.project_id)
         .where(models.Project.company_id == company_id)
-        .order_by(models.Sprint.planned_start_date.desc(), models.Sprint.id)
+        .order_by(sort_start.desc(), models.Sprint.id.desc())
     )
+    if cursor:
+        key, last_id = decode_cursor(cursor)
+        try:
+            last_start = datetime.date.fromisoformat(key)
+        except ValueError as exc:
+            raise InvalidCursor("Invalid pagination cursor") from exc
+        q = q.where(tuple_(sort_start, models.Sprint.id) < tuple_(last_start, last_id))
     if offset:
         q = q.offset(offset)
     if limit is not None:
@@ -14604,14 +15828,27 @@ def create_release(
 
 
 def list_releases(
-    db: Session, company_id: uuid.UUID, limit: int | None = None, offset: int = 0
+    db: Session, company_id: uuid.UUID, limit: int | None = None, offset: int = 0,
+    cursor: str | None = None, release_id: uuid.UUID | None = None,
 ) -> list[models.Release]:
+    """Latest due date first, keyset (due_date, id) DESC: `cursor` is
+    encode_cursor(last.due_date.isoformat(), last.id). `release_id` = that
+    one row (a milestone notification's record focus)."""
     q = (
         select(models.Release)
         .join(models.Project, models.Project.id == models.Release.project_id)
         .where(models.Project.company_id == company_id)
-        .order_by(models.Release.due_date.desc(), models.Release.id)
+        .order_by(models.Release.due_date.desc(), models.Release.id.desc())
     )
+    if release_id is not None:
+        q = q.where(models.Release.id == release_id)
+    if cursor:
+        key, last_id = decode_cursor(cursor)
+        try:
+            last_due = datetime.date.fromisoformat(key)
+        except ValueError as exc:
+            raise InvalidCursor("Invalid pagination cursor") from exc
+        q = q.where(tuple_(models.Release.due_date, models.Release.id) < tuple_(last_due, last_id))
     if offset:
         q = q.offset(offset)
     if limit is not None:
@@ -14861,13 +16098,32 @@ def create_training_session(
 
 
 def list_training_sessions(
-    db: Session, company_id: uuid.UUID, limit: int | None = None, offset: int = 0
+    db: Session, company_id: uuid.UUID, limit: int | None = None, offset: int = 0,
+    cursor: str | None = None,
+    upcoming_from: datetime.date | None = None,
+    past_before: datetime.date | None = None,
 ) -> list[models.TrainingSession]:
-    q = (
-        select(models.TrainingSession)
-        .where(models.TrainingSession.company_id == company_id)
-        .order_by(models.TrainingSession.session_date, models.TrainingSession.id)
-    )
+    """Earliest session_date first, id tie-breaker -- or, with past_before,
+    only sessions before that date, NEWEST first (id DESC tie-breaker).
+    upcoming_from: only sessions on/after that date (ascending). cursor:
+    encode_cursor(session_date, id) of the previous page's last row (Perf
+    Guide s2); raises InvalidCursor."""
+    sd, sid = models.TrainingSession.session_date, models.TrainingSession.id
+    descending = past_before is not None
+    q = select(models.TrainingSession).where(models.TrainingSession.company_id == company_id)
+    if upcoming_from is not None:
+        q = q.where(sd >= upcoming_from)
+    if past_before is not None:
+        q = q.where(sd < past_before)
+    q = q.order_by(sd.desc(), sid.desc()) if descending else q.order_by(sd, sid)
+    if cursor:
+        key, last_id = decode_cursor(cursor)
+        try:
+            last_date = datetime.date.fromisoformat(key)
+        except ValueError as exc:
+            raise InvalidCursor("Invalid pagination cursor") from exc
+        after = tuple_(sd, sid)
+        q = q.where(after < tuple_(last_date, last_id) if descending else after > tuple_(last_date, last_id))
     if offset:
         q = q.offset(offset)
     if limit is not None:
@@ -14878,7 +16134,12 @@ def list_training_sessions(
 def list_skill_ratings(
     db: Session, company_id: uuid.UUID, limit: int | None = None, offset: int = 0,
     visible_ids: "set[uuid.UUID] | None" = None,
+    employee_ids: "list[uuid.UUID] | None" = None,
+    cursor: str | None = None,
 ) -> list[models.EmployeeSkillRating]:
+    """employee_ids: only these employees' ratings (on top of visible_ids,
+    never widening it). cursor: encode_cursor("", id) of the previous
+    page's last row (ordered by id); raises InvalidCursor."""
     q = (
         select(models.EmployeeSkillRating)
         .join(models.Employee, models.Employee.id == models.EmployeeSkillRating.employee_id)
@@ -14887,6 +16148,11 @@ def list_skill_ratings(
     )
     if visible_ids is not None:  # L-30: self, reporting subtree, HR (None = all)
         q = q.where(models.EmployeeSkillRating.employee_id.in_(list(visible_ids) or [uuid.UUID(int=0)]))
+    if employee_ids is not None:
+        q = q.where(models.EmployeeSkillRating.employee_id.in_(list(employee_ids) or [uuid.UUID(int=0)]))
+    if cursor:
+        _key, last_id = decode_cursor(cursor)
+        q = q.where(models.EmployeeSkillRating.id > last_id)
     if offset:
         q = q.offset(offset)
     if limit is not None:
@@ -14960,8 +16226,12 @@ def get_company_settings(db: Session, company_id: uuid.UUID) -> models.CompanySe
 
 
 def get_company_pf_wage_ceiling(db: Session, company_id: uuid.UUID) -> float:
+    """The EPF wage ceiling in force today: the company's own figure if it
+    set one, else the government's (statutory_rules.py)."""
+    from . import statutory_rules
     settings_row = db.get(models.CompanySettings, company_id)
-    return float(settings_row.pf_wage_ceiling) if settings_row is not None else 15000.0
+    own = float(settings_row.pf_wage_ceiling) if settings_row is not None and settings_row.pf_wage_ceiling else None
+    return statutory_rules.Rules.load(db, company_id).pf_ceiling(company_today(db, company_id), own)
 
 
 def get_company_auto_tds_estimate_enabled(db: Session, company_id: uuid.UUID) -> bool:
@@ -15338,7 +16608,7 @@ def update_leave_type(
     return lt
 
 
-def delete_leave_type(db: Session, leave_type_id: uuid.UUID) -> bool:
+def delete_leave_type(db: Session, leave_type_id: uuid.UUID, reason: str | None = None) -> bool:
     """Guarded at the application level, same reasoning/pattern as
     delete_band: hcm_leave_requests.leave_type_id isn't actually enforced
     as a live FK constraint against this table, so deleting a leave type
@@ -15359,7 +16629,7 @@ def delete_leave_type(db: Session, leave_type_id: uuid.UUID) -> bool:
             f"Cannot delete leave type '{lt.name}' -- {in_use} leave request(s) "
             "already reference it."
         )
-    db.delete(lt)
+    soft_delete.mark_deleted(db, lt, reason)
     return True
 
 
@@ -16173,6 +17443,61 @@ def escape_like(text: str) -> str:
     return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+def search_pattern(q: str | None) -> str | None:
+    """'%q%' with LIKE wildcards in the user's text escaped, or None when q is
+    blank. Always pair with ilike(..., escape="\\\\")."""
+    q = (q or "").strip()
+    return f"%{escape_like(q)}%" if q else None
+
+
+def employee_search_ids(q: str | None):
+    """Sub-select of employee ids whose name or code contains q (case-
+    insensitive), or None when q is blank. Only ever ANDed onto a query that
+    is already company/RBAC scoped, so it can narrow but never widen it."""
+    pat = search_pattern(q)
+    if pat is None:
+        return None
+    return select(models.Employee.id).where(
+        or_(
+            employee_full_name_expr().ilike(pat, escape="\\"),
+            models.Employee.employee_code.ilike(pat, escape="\\"),
+        )
+    )
+
+
+def employee_full_name_expr():
+    """"First Last" for name search. Same value as concat_ws(' ', first,
+    last) for a non-null first_name, but built from IMMUTABLE functions so
+    the trigram index ix_emp_fullname_trgm (db/2026_12_01_perf_indexes.sql)
+    can serve `ILIKE '%...%'` on it -- concat_ws is only STABLE and can't be
+    indexed. Keep in sync with that index expression."""
+    return func.btrim(
+        models.Employee.first_name.op("||")(" ").op("||")(func.coalesce(models.Employee.last_name, ""))
+    )
+
+
+def _employee_search_clause(q, search: str | None):
+    """Narrow a query that already joins models.Employee to employees whose
+    name or code contains `search` (case-insensitive, wildcards escaped)."""
+    term = " ".join((search or "").split())[:100]
+    if not term:
+        return q
+    pat = f"%{escape_like(term)}%"
+    return q.where(or_(
+        employee_full_name_expr().ilike(pat, escape="\\"),
+        models.Employee.employee_code.ilike(pat, escape="\\"),
+    ))
+
+
+def _employee_search_filter(q, employee_id_col, search: str | None):
+    """Same, for a query that does not join Employee: restricts to employees
+    matching `search` through an IN subquery on the row's employee id."""
+    if not " ".join((search or "").split()):
+        return q
+    match = _employee_search_clause(select(models.Employee.id), search)
+    return q.where(employee_id_col.in_(match))
+
+
 def list_employees_paginated(
     db: Session,
     company_id: uuid.UUID,
@@ -16205,7 +17530,7 @@ def list_employees_paginated(
     if search:
         # L-09: % and _ typed by the user are literal characters, not wildcards.
         pat = f"%{escape_like(search)}%"
-        full_name = func.concat_ws(" ", models.Employee.first_name, models.Employee.last_name)
+        full_name = employee_full_name_expr()
         q = q.where(
             or_(
                 models.Employee.first_name.ilike(pat, escape="\\"),
@@ -16220,7 +17545,7 @@ def list_employees_paginated(
         q = q.where(models.Employee.employee_code.ilike(f"%{escape_like(employee_code.strip())}%", escape="\\"))
     if (name or "").strip():
         # Every word must appear in "first last" -- "kumar raj" finds Raj Kumar.
-        full = func.concat_ws(" ", models.Employee.first_name, models.Employee.last_name)
+        full = employee_full_name_expr()
         for word in name.split():
             q = q.where(full.ilike(f"%{escape_like(word)}%", escape="\\"))
     if dept:
@@ -16467,6 +17792,9 @@ def employee_rate_out(db: Session, employee: models.Employee, can_edit: bool) ->
         "currency_code": (employee.contract_rate_currency or default_currency).upper(),
         "payroll_currency": default_currency,
         "effective_from": current.effective_from if current else (rows[0].effective_from if rows else None),
+        "stipend_enabled": bool(employee.freelancer_stipend_enabled),
+        "stipend_monthly": float(employee.freelancer_stipend_monthly) if employee.freelancer_stipend_enabled
+        and employee.freelancer_stipend_monthly is not None else None,
         "can_edit": can_edit,
         "history": [
             {
@@ -17104,9 +18432,10 @@ def update_exit_letter_template_by_id(
     return row
 
 
-def delete_exit_letter_template(db: Session, company_id: uuid.UUID, letter_type: str, template_id: uuid.UUID) -> None:
+def delete_exit_letter_template(db: Session, company_id: uuid.UUID, letter_type: str, template_id: uuid.UUID,
+                                reason: str | None = None) -> None:
     _delete_html_template(db, models.ExitLetterHtmlTemplate, company_id, template_id,
-                          extra=(models.ExitLetterHtmlTemplate.letter_type, letter_type))
+                          extra=(models.ExitLetterHtmlTemplate.letter_type, letter_type), reason=reason)
 
 
 def activate_exit_letter_template(db: Session, company_id: uuid.UUID, letter_type: str, template_id: uuid.UUID) -> "models.ExitLetterHtmlTemplate":
@@ -17172,8 +18501,8 @@ def update_email_template_by_id(
     return row
 
 
-def delete_email_template(db: Session, company_id: uuid.UUID, template_id: uuid.UUID) -> None:
-    _delete_html_template(db, models.EmailHtmlTemplate, company_id, template_id)
+def delete_email_template(db: Session, company_id: uuid.UUID, template_id: uuid.UUID, reason: str | None = None) -> None:
+    _delete_html_template(db, models.EmailHtmlTemplate, company_id, template_id, reason=reason)
 
 
 def activate_email_template(db: Session, company_id: uuid.UUID, template_id: uuid.UUID) -> "models.EmailHtmlTemplate":
@@ -17277,6 +18606,25 @@ def exit_letter_eligibility(
             "letters can be generated from that date."
         )
     return True, "Eligible"
+
+
+def exit_letter_eligible_clause(db: Session, company_id: uuid.UUID, letter_type: str):
+    """SQL WHERE clause on ExitRequestModel matching exactly the exits
+    exit_letter_eligibility (and fnf_statement_eligibility) says are
+    eligible for [letter_type] -- keep the two in step."""
+    er = models.ExitRequestModel
+    if letter_type == "fnf_statement":
+        fs, line = models.FinalSettlement, models.FinalSettlementLine
+        return select(fs.id).where(
+            fs.exit_id == er.id,
+            fs.status.in_(("approved", "posted", "paid")),
+            select(line.id).where(line.settlement_id == fs.id).exists(),
+        ).exists()
+    return or_(
+        er.status == "completed",
+        and_(er.status == "approved", er.last_working_day.is_not(None),
+             er.last_working_day <= company_today(db, company_id)),
+    )
 
 
 def list_exit_letters(

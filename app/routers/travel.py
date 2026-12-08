@@ -2,11 +2,12 @@ import re
 import uuid
 from datetime import datetime, timezone
 
+from typing import Annotated
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from .. import crud, expense_claims, form_config, models, schemas, travel_expense as te
+from .. import crud, expense_claims, form_config, models, schemas, soft_delete, travel_expense as te
 from ..database import get_db
 from ..deps import DEFAULT_LIST_LIMIT, get_current_user, require_module_enabled
 from ..expense_report_pdf import render_expense_report_pdf
@@ -62,6 +63,21 @@ def _attachment_out(a: models.Attachment) -> schemas.AttachmentOut:
     )
 
 
+def _statuses(raw: str | None) -> list[str] | None:
+    """Comma-separated raw statuses (?statuses=pending,submitted) -> list."""
+    vals = [v.strip() for v in (raw or "").split(",") if v.strip()]
+    return vals or None
+
+
+def _set_next_cursor(response, limit: int | None, rows: list, cursor_of) -> None:
+    """A full page carries the next page's keyset cursor in X-Next-Cursor
+    (no header = last page). `response` is None when a handler is called
+    directly (approval_inbox, report exports)."""
+    if isinstance(response, Response) and limit is not None and rows and len(rows) == limit:
+        response.headers["X-Next-Cursor"] = cursor_of(rows[-1])
+        response.headers["Access-Control-Expose-Headers"] = "X-Next-Cursor"
+
+
 # ─────────────────────────────── travel requests ────────────────────────────
 
 
@@ -83,23 +99,56 @@ def list_travel_requests(
     offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
+    # Server-side paging / filters for the Travel screen (Performance &
+    # Scalability Guide s1/s2). Plain defaults: approval_inbox calls this
+    # handler directly as a function.
+    statuses: str | None = None,
+    q: str | None = None,
+    employee_id: uuid.UUID | None = None,
+    cursor: str | None = None,
+    response: Response = None,
 ):
+    """A full page carries the next page's keyset cursor in the
+    X-Next-Cursor header; no header = last page."""
     company = db.get(models.Company, current_user.company_id)
     visible_ids = crud.get_visible_employee_ids_for_requests(db, current_user, "travel_request")
-    rows = crud.list_travel_requests(
-        db, company.id, status=status, employee_ids=visible_ids, limit=limit, offset=offset,
-    )
+    if employee_id is not None:
+        # One employee (the expense form's trip picker) -- never beyond
+        # what the caller may see.
+        if not _can_see(db, current_user, employee_id, "travel_request"):
+            return []
+        visible_ids = [employee_id]
+    try:
+        rows = crud.list_travel_requests(
+            db, company.id, status=status, employee_ids=visible_ids, limit=limit, offset=offset,
+            statuses=_statuses(statuses), search=q, cursor=cursor,
+        )
+    except crud.InvalidCursor as exc:
+        raise HTTPException(status_code=400, detail="Invalid pagination cursor") from exc
+    _set_next_cursor(response, limit, rows, lambda r: crud.encode_cursor(r.from_date.isoformat(), r.id))
     id_pool = {r.employee_id for r in rows} | {r.approver_id for r in rows if r.approver_id}
     names = crud.employee_display_names_bulk(db, id_pool)
     codes = crud.employee_codes_bulk(db, {r.employee_id for r in rows})
     projects = _project_names(db, company.id)
     payroll = crud.reimbursement_payroll_statuses(db, company.id, "travel_request", rows)
     custom = form_config.load_custom_values(db, company.id, "travel_request", [r.id for r in rows])
+    _keep = te.preload_employees(db, {r.employee_id for r in rows})  # noqa: F841 -- keeps them in the session
     out = [te.travel_request_out(db, r, names=names, codes=codes, viewer=current_user, projects=projects,
                                  custom_values=custom) for r in rows]
     for item in out:
         item.payroll_status = payroll.get(item.id)
     return out
+
+
+@router.get("/travel-requests/summary")
+def travel_requests_summary(
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+) -> dict:
+    """{"counts": {raw status: n}} over every travel request the caller may
+    see (same scope as GET /travel-requests) -- the status chips' numbers."""
+    visible_ids = crud.get_visible_employee_ids_for_requests(db, current_user, "travel_request")
+    return {"counts": crud.travel_request_status_counts(db, current_user.company_id, visible_ids)}
 
 
 @router.get("/travel-requests/{travel_request_id}", response_model=schemas.TravelRequestOut)
@@ -274,6 +323,7 @@ def recall_travel_request(
 @router.delete("/travel-requests/{travel_request_id}", status_code=204)
 def delete_travel_request(
     travel_request_id: uuid.UUID,
+    reason: Annotated[str | None, Query(max_length=500)] = None,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
@@ -281,12 +331,9 @@ def delete_travel_request(
     _require_owner(current_user, row.employee_id, "travel request")
     _require_editable(row.status, "travel request")
     employee = db.get(models.Employee, row.employee_id)
-    for a in crud.list_attachments_for_entity(db, _TRAVEL_ENTITY, row.id):
-        delete_uploaded_file(a.file_url)
-        crud.delete_attachment(db, a)
-    crud.create_audit_log(db, employee.company_id, current_user.id, "delete", _TRAVEL_ENTITY, row.id)
-    form_config.delete_custom_values_for(db, employee.company_id, row.id)
-    db.delete(row)
+    crud.create_audit_log(db, employee.company_id, current_user.id, "soft_delete", _TRAVEL_ENTITY, row.id,
+                          changes={"reason": reason})
+    soft_delete.mark_deleted(db, row, reason, current_user.id)  # attachments / custom values stay for a restore
     db.commit()
 
 
@@ -403,6 +450,7 @@ def list_travel_attachments(
 def delete_travel_attachment(
     travel_request_id: uuid.UUID,
     attachment_id: uuid.UUID,
+    reason: Annotated[str | None, Query(max_length=500)] = None,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
@@ -412,8 +460,9 @@ def delete_travel_attachment(
     a = crud.get_attachment_for_entity(db, _TRAVEL_ENTITY, row.id, attachment_id)
     if a is None:
         raise HTTPException(status_code=404, detail="Attachment not found")
-    delete_uploaded_file(a.file_url)
-    crud.delete_attachment(db, a)
+    crud.delete_attachment(db, a, reason)  # soft delete: the stored receipt file is kept
+    crud.create_audit_log(db, row.company_id, current_user.id, "soft_delete", "travel_attachment", a.id,
+                          changes={"reason": reason})
     db.commit()
 
 
@@ -443,26 +492,53 @@ def list_expense_reports(
     offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
+    # Server-side paging / filters (Performance & Scalability Guide s1/s2).
+    # Plain defaults: approval_inbox calls this handler directly.
+    statuses: str | None = None,
+    q: str | None = None,
+    cursor: str | None = None,
+    response: Response = None,
 ):
+    """A full page carries the next page's keyset cursor in the
+    X-Next-Cursor header; no header = last page."""
     company = db.get(models.Company, current_user.company_id)
     visible_ids = crud.get_visible_employee_ids_for_requests(db, current_user, "expense_claim")
     # Drafts are private to their owner: approvers / admins see a claim once
     # it has been submitted.
-    rows = crud.list_expense_claims(
-        db, company.id, employee_ids=visible_ids, limit=limit, offset=offset,
-        drafts_of=current_user.employee_id,
-    )
+    try:
+        rows = crud.list_expense_claims(
+            db, company.id, employee_ids=visible_ids, limit=limit, offset=offset,
+            drafts_of=current_user.employee_id, statuses=_statuses(statuses), search=q, cursor=cursor,
+        )
+    except crud.InvalidCursor as exc:
+        raise HTTPException(status_code=400, detail="Invalid pagination cursor") from exc
+    _set_next_cursor(response, limit, rows, lambda c: crud.encode_cursor(c.claim_date.isoformat(), c.id))
     id_pool = {c.employee_id for c in rows} | {c.approver_id for c in rows if c.approver_id} \
         | {c.expense_approver_id for c in rows if c.expense_approver_id}
     names = crud.employee_display_names_bulk(db, id_pool)
     codes = crud.employee_codes_bulk(db, {c.employee_id for c in rows})
     payroll = crud.reimbursement_payroll_statuses(db, company.id, "expense_claim", rows)
     custom = form_config.load_custom_values(db, company.id, "expense_claim", [c.id for c in rows])
-    out = [te.expense_report_out(db, claim, names=names, codes=codes, viewer=current_user, custom_values=custom)
+    prefetched = te.prefetch_expense_list(db, rows, current_user)
+    out = [te.expense_report_out(db, claim, names=names, codes=codes, viewer=current_user, custom_values=custom,
+                                 prefetched=prefetched)
            for claim in rows]
     for item in out:
         item.payroll_status = payroll.get(item.id)
     return out
+
+
+@router.get("/expense-reports/summary")
+def expense_reports_summary(
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+) -> dict:
+    """{"rows": [{status, currency_code, mine, count, amount}]} over every
+    expense report the caller may see (same scope as GET /expense-reports)
+    -- the Expense Reports tiles and status chips, computed in SQL."""
+    visible_ids = crud.get_visible_employee_ids_for_requests(db, current_user, "expense_claim")
+    return {"rows": crud.expense_claim_summary(
+        db, current_user.company_id, employee_ids=visible_ids, drafts_of=current_user.employee_id)}
 
 
 @router.get("/expense-reports/{claim_id}", response_model=schemas.ExpenseReportOut)
@@ -630,18 +706,16 @@ def recall_expense_report(
 @router.delete("/expense-reports/{claim_id}", status_code=204)
 def delete_expense_report(
     claim_id: uuid.UUID,
+    reason: Annotated[str | None, Query(max_length=500)] = None,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
     claim = _load_claim(db, claim_id, current_user, lock=True)
     _require_owner(current_user, claim.employee_id, "expense report")
     _require_editable(claim.status, "expense report")
-    for a in crud.list_attachments_for_entity(db, _EXPENSE_ENTITY, claim.id):
-        delete_uploaded_file(a.file_url)
-        crud.delete_attachment(db, a)
-    crud.create_audit_log(db, claim.company_id, current_user.id, "delete", _EXPENSE_ENTITY, claim.id)
-    form_config.delete_custom_values_for(db, claim.company_id, claim.id)
-    db.delete(claim)
+    crud.create_audit_log(db, claim.company_id, current_user.id, "soft_delete", _EXPENSE_ENTITY, claim.id,
+                          changes={"reason": reason})
+    soft_delete.mark_deleted(db, claim, reason, current_user.id)  # attachments / custom values stay for a restore
     db.commit()
 
 
@@ -815,6 +889,7 @@ def list_expense_attachments(
 def delete_expense_attachment(
     claim_id: uuid.UUID,
     attachment_id: uuid.UUID,
+    reason: Annotated[str | None, Query(max_length=500)] = None,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
@@ -824,8 +899,9 @@ def delete_expense_attachment(
     a = crud.get_attachment_for_entity(db, _EXPENSE_ENTITY, claim.id, attachment_id)
     if a is None:
         raise HTTPException(status_code=404, detail="Attachment not found")
-    delete_uploaded_file(a.file_url)
-    crud.delete_attachment(db, a)
+    crud.delete_attachment(db, a, reason)  # soft delete: the stored receipt file is kept
+    crud.create_audit_log(db, claim.company_id, current_user.id, "soft_delete", "expense_attachment", a.id,
+                          changes={"reason": reason})
     db.commit()
 
 

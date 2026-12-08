@@ -152,6 +152,56 @@ class AttendanceQATests(_QABase):
         self.reg(d, self.local(d, 9), self.local(d, 18))
         self.assertEqual(self.status(self.reg, d, self.local(d, 9, 30), self.local(d, 18)), 409)
 
+    def test_regularization_slices_and_cursor_paging(self):
+        from fastapi import Response
+
+        days = [self.today - k * DAY for k in (4, 5, 6)]
+        self.clear_attendance(*days)
+        made = [self.reg(d, self.local(d, 9), self.local(d, 18)).id for d in days]  # newest date first
+
+        def page(cursor=None, history=False):
+            resp = Response()
+            rows = att_api.list_regularizations(
+                status=None, limit=1, offset=0, db=self.db, current_user=self.emp_user,
+                employee_id=self.emp.id, history=history, cursor=cursor, response=resp)
+            return rows, resp.headers.get("x-next-cursor")
+
+        seen, cursor = [], None
+        for _ in range(200):
+            rows, cursor = page(cursor)
+            seen += [r.id for r in rows]
+            if cursor is None:
+                break
+        self.assertEqual([i for i in seen if i in made], made)  # newest date first, no repeats
+        self.assertEqual(len(seen), len(set(seen)))
+        # Pending requests never appear in the history slice; they do in status=pending.
+        hist = att_api.list_regularizations(status=None, limit=500, offset=0, db=self.db,
+                                            current_user=self.emp_user, employee_id=self.emp.id, history=True)
+        self.assertFalse({r.id for r in hist} & set(made))
+        pend = att_api.list_regularizations(status="pending", limit=None, offset=0, db=self.db,
+                                            current_user=self.emp_user, employee_id=self.emp.id)
+        self.assertTrue(set(made) <= {r.id for r in pend})
+        # Deep-link lookup by id: exactly that row; filters still apply.
+        one = att_api.list_regularizations(status=None, limit=1, offset=0, db=self.db,
+                                           current_user=self.emp_user, id=made[-1])
+        self.assertEqual([r.id for r in one], [made[-1]])
+        self.assertEqual(att_api.list_regularizations(status=None, limit=1, offset=0, db=self.db,
+                                                      current_user=self.emp_user, id=made[-1], history=True), [])
+        # Narrowing to someone the caller can't see returns nothing.
+        visible = crud.get_visible_employee_ids_for_requests(self.db, self.emp_user, "attendance_regularization")
+        other = None if visible is None else next(
+            (u for u in self.plain if u.employee_id not in set(visible)), None)
+        if other is not None:
+            self.assertEqual(att_api.list_regularizations(
+                status=None, limit=None, offset=0, db=self.db, current_user=self.emp_user,
+                employee_id=other.employee_id), [])
+            hidden = self.db.scalar(select(models.AttendanceRegularization.id).where(
+                models.AttendanceRegularization.employee_id == other.employee_id).limit(1))
+            if hidden is not None:  # an invisible row is never returned by id
+                self.assertEqual(att_api.list_regularizations(
+                    status=None, limit=1, offset=0, db=self.db, current_user=self.emp_user, id=hidden), [])
+        self.assertEqual(self.status(page, "not-a-cursor"), 400)
+
     def test_m12_backdate_window_and_joining_date(self):
         self.assertEqual(self.status(self.reg, self.today - 40 * DAY, self.local(self.today - 40 * DAY, 9)), 400)
         self.emp.date_of_joining = self.today - 5 * DAY
@@ -435,6 +485,91 @@ class WorkQATests(_QABase):
         # An admin sees the employee's rows too.
         admin_rows = proj_api.list_allocations(employee_id=self.emp.id, db=self.db, current_user=self.owner)
         self.assertIn(self.project.id, {r.project_id for r in admin_rows})
+
+    def test_projects_module_search_and_cursor_paging(self):
+        """Keyset paging (X-Next-Cursor) + ?q= for /projects, /sprints,
+        /releases and /project-allocations: pages concatenate to exactly the
+        unpaged list, in order, with no row repeated or missing."""
+        from fastapi import Response
+        from app.deps import ListPage
+
+        def walk(fn, limit, **kw):
+            out, cursor = [], None
+            for _ in range(1000):
+                resp = Response()
+                rows = fn(limit=limit, offset=0, cursor=cursor, response=resp, db=self.db,
+                          current_user=self.owner, **kw)
+                out.extend(rows)
+                cursor = resp.headers.get("x-next-cursor")
+                if cursor is None:
+                    return out
+                self.assertEqual(len(rows), limit)
+            self.fail("paging did not terminate")
+
+        tag = f"QAPG{uuid.uuid4().hex[:6]}"
+        made = [crud.create_project(self.db, self.company_id, f"{tag} {n}", "active") for n in "cab"]
+        paged = walk(proj_api.list_projects, 2, employee_id=None, q=tag.lower())
+        self.assertEqual([p.id for p in paged], [p.id for p in sorted(made, key=lambda p: p.name)])
+        self.assertEqual(walk(proj_api.list_projects, 2, employee_id=None, q="no-such-project-zz"), [])
+        self.assertEqual(self.status(proj_api.list_projects, employee_id=None, limit=2, offset=0, cursor="garbage",
+                                     db=self.db, current_user=self.owner), 400)
+
+        for i in range(3):
+            crud.create_sprint(self.db, made[0].id, f"S{i}", self.today + i * DAY if i else None, None)
+            crud.create_release(self.db, made[0].id, f"R{i}", self.today + (i % 2) * DAY)
+        self.db.flush()
+        for fn in (proj_api.list_sprints, proj_api.list_releases):
+            full = fn(limit=None, offset=0, db=self.db, current_user=self.owner)
+            self.assertEqual([r.id for r in walk(fn, 2)], [r.id for r in full])
+        one = full[-1]
+        self.assertEqual([r.id for r in proj_api.list_releases(limit=None, offset=0, release_id=one.id,
+                                                               db=self.db, current_user=self.owner)], [one.id])
+
+        self.allocate()
+        crud.create_project_allocation(self.db, made[1].id, self.emp.id, 0, start_date=self.today - 5 * DAY)
+        crud.create_project_allocation(self.db, made[2].id, self.emp.id, 0, start_date=self.today - 5 * DAY)
+        full = proj_api.list_allocations(employee_id=self.emp.id, db=self.db, current_user=self.owner)
+        out, cursor = [], None
+        while True:
+            resp = Response()
+            rows = proj_api.list_allocations(employee_id=self.emp.id, page=ListPage(limit=1, offset=0),
+                                             cursor=cursor, response=resp, db=self.db, current_user=self.owner)
+            out.extend(rows)
+            cursor = resp.headers.get("x-next-cursor")
+            if cursor is None:
+                break
+        self.assertGreaterEqual(len(full), 3)
+        self.assertEqual([r.id for r in out], [r.id for r in full])
+        # Repeatable employee_id narrows server-side (team view: reports +
+        # self) and can never widen the caller's scope.
+        many = proj_api.list_allocations(employee_id=[self.emp.id, uuid.uuid4()], db=self.db,
+                                         current_user=self.owner)
+        self.assertEqual([r.id for r in many], [r.id for r in full])
+        if crud.project_scope_employee_id(self.db, self.emp_user) is not None:
+            mine = proj_api.list_allocations(employee_id=[self.owner.employee_id, self.emp.id], db=self.db,
+                                             current_user=self.emp_user)
+            self.assertEqual({r.employee_id for r in mine}, {self.emp.id})
+            self.assertEqual(proj_api.list_allocations(employee_id=[self.owner.employee_id], db=self.db,
+                                                       current_user=self.emp_user), [])
+        # ?team=true: the caller + their direct reports, resolved server-side.
+        old_rm = self.emp.reporting_manager_id
+        self.emp.reporting_manager_id = self.owner.employee_id
+        self.db.flush()
+        team_rows = proj_api.list_allocations(team=True, db=self.db, current_user=self.owner)
+        team_ids = {self.owner.employee_id, *self.db.scalars(select(models.Employee.id).where(
+            models.Employee.reporting_manager_id == self.owner.employee_id)).all()}
+        self.assertTrue({r.employee_id for r in team_rows} <= team_ids)
+        self.assertEqual([r.id for r in proj_api.list_allocations(
+            employee_id=[self.emp.id], team=True, db=self.db, current_user=self.owner)], [r.id for r in full])
+        if old_rm != self.owner.employee_id:
+            self.emp.reporting_manager_id = old_rm
+            self.db.flush()
+            self.assertEqual(proj_api.list_allocations(
+                employee_id=[self.emp.id], team=True, db=self.db, current_user=self.owner), [])
+        # An IC employee's team view never leaves their own scope.
+        self.assertTrue({r.employee_id for r in proj_api.list_allocations(
+            team=True, db=self.db, current_user=self.emp_user)} <= {self.emp.id}
+            or crud.project_scope_employee_id(self.db, self.emp_user) is None)
 
     def test_m23_l18_visibility(self):
         self.allocate()

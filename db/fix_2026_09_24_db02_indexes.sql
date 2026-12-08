@@ -28,7 +28,7 @@ CROSS JOIN (VALUES
   ('CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_att_emp_date ON %I.hcm_attendance_records (employee_id, attendance_date)', 'hcm_attendance_records'),
   -- leave
   ('CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_leave_req_emp_dates ON %I.hcm_leave_requests (employee_id, from_date, to_date)', 'hcm_leave_requests'),
-  ('CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_leave_req_company_from ON %I.hcm_leave_requests (company_id, from_date DESC)', 'hcm_leave_requests'),
+  -- ix_leave_req_company_from superseded by ix_leave_req_company_from_id (2026_12_03_paging_indexes.sql)
   ('CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_leave_alloc_emp_type ON %I.hcm_leave_allocations (employee_id, leave_type_id)', 'hcm_leave_allocations'),
   ('CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_shift_assign_emp_from ON %I.hcm_shift_assignments (employee_id, from_date)', 'hcm_shift_assignments'),
   -- notifications (every unread-count poll) and audit log

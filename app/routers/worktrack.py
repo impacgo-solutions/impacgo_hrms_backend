@@ -25,7 +25,7 @@ import secrets
 import string
 import uuid
 from decimal import Decimal
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field, ValidationError
@@ -33,7 +33,7 @@ from sqlalchemy import func, or_, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from .. import access_lifecycle, auth_state, crud, models, role_tiers, schemas, security, work_rules
+from .. import access_lifecycle, auth_state, crud, keycloak_sync, models, role_tiers, schemas, security, soft_delete, work_rules
 from .. import employee_validation as ev
 from ..database import get_db
 from ..deps import get_current_user
@@ -92,7 +92,8 @@ WT_DDL = [
         status varchar(30),
         avatar_url text,
         details jsonb NOT NULL DEFAULT '{}'::jsonb,
-        created_at timestamptz NOT NULL DEFAULT now())""",
+        created_at timestamptz NOT NULL DEFAULT now(),
+        deleted_at timestamptz, deleted_by uuid, delete_reason text)""",
     "CREATE INDEX IF NOT EXISTS ix_pm_wt_activities_created ON pm_wt_activities (company_id, created_at)",
     """CREATE TABLE IF NOT EXISTS pm_wt_freelancer_invoices (
         id uuid PRIMARY KEY,
@@ -796,9 +797,7 @@ def _delete_entry(ctx: Ctx, entry_id: uuid.UUID) -> None:
         return
     if ts.employee_id != ctx.employee_id and not ctx.is_admin:
         raise WtError("You can only delete your own work entries.", "42501", 403)
-    db.execute(text("delete from pm_wt_entry_meta where entry_id = :id"), {"id": str(entry_id)})
-    db.delete(e)
-    db.flush()
+    soft_delete.mark_deleted(db, e, None, ctx.user.id)  # entry meta stays
     crud.resync_timesheet_hours(db, ts.employee_id, ts.week_start)
 
 
@@ -885,7 +884,7 @@ def _insert_checkin(ctx: Ctx, v: dict) -> uuid.UUID:
 
 def _activity_rows(ctx: Ctx) -> list[dict]:
     out = []
-    for r in ctx.db.execute(text("select * from pm_wt_activities where company_id = :c"), {"c": str(ctx.company_id)}).mappings():
+    for r in ctx.db.execute(text("select * from pm_wt_activities where company_id = :c and deleted_at is null"), {"c": str(ctx.company_id)}).mappings():
         row = {
             "id": str(r["id"]), "employee_id": r["employee_code"], "employee_name": r["employee_name"],
             "employee_email": r["employee_email"], "action": r["action"], "project": r["project"],
@@ -1184,7 +1183,12 @@ def _write(ctx: Ctx, q: QueryIn) -> list[dict]:
         if not ids:
             return []
         if op == "delete":
-            ctx.db.execute(text("delete from pm_wt_activities where id = any(cast(:ids as uuid[]))"), {"ids": ids})
+            # soft delete: row kept (deleted_at / deleted_by / delete_reason), hidden from _activity_rows
+            ctx.db.execute(text(
+                "update pm_wt_activities set deleted_at = now(), deleted_by = :u, delete_reason = :r "
+                "where id = any(cast(:ids as uuid[])) and deleted_at is null"),
+                {"ids": ids, "u": ctx.user.id if ctx.user is not None else None,
+                 "r": ((q.values or {}).get("reason") or None) if isinstance(q.values, dict) else None})
             return []
         if op == "update" and q.values:
             sets = {_ACTIVITY_COLS[k]: val for k, val in q.values.items() if k in _ACTIVITY_COLS}
@@ -1298,7 +1302,7 @@ def change_my_password(payload: PasswordIn, db: Session = Depends(get_db),
     _set_password(db, current_user, current_user, payload.new_password)
 
 
-def _set_password(db: Session, actor: models.User, target: models.User, new_password: str) -> None:
+def _set_password(db: Session, actor: models.User, target: models.User, new_password: str, *, sync_keycloak: bool = False) -> None:
     """Same steps as HRMS Administration > reset password: new hash, every
     older session ends, audit log -- and the login cache is refreshed after
     commit so signing in with the new password works straight away."""
@@ -1306,6 +1310,14 @@ def _set_password(db: Session, actor: models.User, target: models.User, new_pass
     public_id = auth_state.public_user_id_for_core_user(db, target)
     auth_state.bump_token_version(db, public_id)
     crud.create_audit_log(db, actor.company_id, actor.id, "reset_password", "user", target.id)
+    if sync_keycloak:  # an ADMIN reset: Keycloak must follow, else nothing changes in either place (502)
+        try:
+            keycloak_sync.reset_password_or_raise(
+                (target.employee.work_email if target.employee else None) or target.email, new_password,
+                *keycloak_sync.split_name(target.full_name))
+        except HTTPException:
+            db.rollback()
+            raise
     db.commit()
     auth_state.invalidate(public_id)
 
@@ -1329,5 +1341,5 @@ def admin_reset_password(payload: ResetPasswordIn, db: Session = Depends(get_db)
         error = role_tiers.user_management_error(db, current_user, target)
         if error is not None:
             raise HTTPException(status_code=403, detail={"message": error, "code": "42501"})
-    _set_password(db, current_user, target, payload.new_password)
+    _set_password(db, current_user, target, payload.new_password, sync_keycloak=True)
     return True

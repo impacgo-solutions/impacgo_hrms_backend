@@ -61,7 +61,7 @@ def list_flagged() -> int:
                 continue
             for r in db.execute(text(
                 f"SELECT email, password_reset_required_at FROM {auth_state._quoted(slug)}.core_users "
-                "WHERE password_reset_required ORDER BY password_reset_required_at"
+                "WHERE password_reset_required AND deleted_at IS NULL ORDER BY password_reset_required_at"
             )).all():
                 found += 1
                 print(f"{slug}\t{r.email}\tflagged {r.password_reset_required_at:%Y-%m-%d %H:%M}")

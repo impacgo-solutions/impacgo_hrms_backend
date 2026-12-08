@@ -54,6 +54,8 @@ def list_audit_logs(
     offset: int = Query(0, ge=0),
     from_date: date | None = Query(None),
     to_date: date | None = Query(None),
+    # Optional server-side search: actor name/email, action or entity.
+    q: str | None = Query(None, max_length=100),
     db: Session = Depends(get_db),
     # View is enough to read the log (the UI shows it at View level too).
     current_user: models.User = Depends(require_view_permission("audit_logs")),
@@ -64,7 +66,7 @@ def list_audit_logs(
     this with no query params at all and is unaffected. offset/from_date/
     to_date are new capability for a caller that wants to page past that
     200-row window or filter by date, not exposed in the UI yet."""
-    rows = crud.list_audit_logs(db, current_user.company_id, limit, offset, from_date, to_date)
+    rows = crud.list_audit_logs(db, current_user.company_id, limit, offset, from_date, to_date, search=q)
     actor_names = _bulk_actor_names(db, {a.user_id for a in rows if a.user_id is not None})
     return [
         schemas.AuditLogOut(

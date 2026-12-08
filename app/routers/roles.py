@@ -1,6 +1,7 @@
 import logging
 import uuid
 
+from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
@@ -300,6 +301,7 @@ def update_role(
 @router.delete("/{role_id}", status_code=204)
 def delete_role(
     role_id: uuid.UUID,
+    reason: Annotated[str | None, Query(max_length=500)] = None,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(require_permission("system_settings_rbac")),
 ):
@@ -310,12 +312,13 @@ def delete_role(
     _require_role_editable(db, current_user, role)
 
     try:
-        crud.delete_role(db, role)
+        crud.delete_role(db, role, reason)
     except ValueError as exc:
         db.rollback()
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
-    crud.create_audit_log(db, company.id, current_user.id, "delete", "role", role_id)
+    crud.create_audit_log(db, company.id, current_user.id, "soft_delete", "role", role_id,
+                          changes={"reason": reason})
     db.commit()
 
 

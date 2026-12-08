@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import sys
 import unittest
+import uuid
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -88,6 +89,82 @@ class AssetIdFormatTests(_QABase):
     def test_given_tag_still_checked_for_duplicates(self):
         tag = self.create().json()["tag"]
         self.assertEqual(self.create(tag=tag).status_code, 409)
+
+    # ── server-side paging (Performance & Scalability Guide s1/s2) ──
+    def walk(self, path, **params):
+        """Every row of `path` by following X-Next-Cursor, 2 rows a page."""
+        rows, cursor = [], None
+        for _ in range(500):
+            q = {**params, "limit": 2, **({"cursor": cursor} if cursor else {})}
+            r = self.client.get(path, params=q)
+            self.assertEqual(r.status_code, 200, r.text)
+            rows += r.json()
+            cursor = r.headers.get("x-next-cursor")
+            if not cursor:
+                return rows
+            self.assertIn("X-Next-Cursor", r.headers.get("access-control-expose-headers", ""))
+        self.fail("cursor never ended")
+
+    def test_lists_page_by_cursor_and_filter_on_the_server(self):
+        marker = "QAPG" + uuid.uuid4().hex[:6].upper()
+        tags = [self.create(tag=f"{marker}-{i}", model=f"{marker} model").json()["tag"] for i in range(5)]
+        emp = self.template_emp
+        # Inventory: search + cursor -> exactly our 5, in tag order, no repeats.
+        found = self.walk("/api/asset-inventory", q=marker.lower())
+        self.assertEqual([a["tag"] for a in found], sorted(tags))
+        full = self.walk("/api/asset-inventory")
+        self.assertEqual(len(full), len({a["id"] for a in full}))
+        self.assertEqual(len(full), len(self.client.get("/api/asset-inventory", params={"limit": 500}).json()))
+        avail = {a["tag"] for a in self.walk("/api/asset-inventory", status="available")}
+        self.assertTrue(set(tags) <= avail)
+        # Assign all 5, return 3: active / returned / per-employee slices.
+        ids = []
+        for t in tags:
+            r = self.client.post("/api/asset-assignments",
+                                 json={"asset_tag": t, "employee_id": str(emp.id), "assigned_on": "2026-01-05"})
+            self.assertEqual(r.status_code, 201, r.text)
+            self.assertEqual(r.json()["asset_model"], f"{marker} model")
+            ids.append(r.json()["id"])
+        for i in ids[:3]:
+            r = self.client.patch(f"/api/asset-assignments/{i}/return",
+                                  json={"returned_on": "2026-02-01", "return_condition": "Good"})
+            self.assertEqual(r.status_code, 200, r.text)
+        self.assertFalse({a["tag"] for a in self.walk("/api/asset-inventory", status="available")} & set(tags[3:]))
+        active = self.walk("/api/asset-assignments", active="true")
+        self.assertTrue(set(ids[3:]) <= {a["id"] for a in active})
+        self.assertFalse(set(ids[:3]) & {a["id"] for a in active})
+        self.assertTrue(all(a["returned_on"] is None for a in active))
+        returned = self.walk("/api/asset-assignments", returned="true")
+        self.assertTrue(set(ids[:3]) <= {a["id"] for a in returned})
+        self.assertEqual(len(returned), len({a["id"] for a in returned}))
+        dates = [a["returned_on"] for a in returned]
+        self.assertEqual(dates, sorted(dates, reverse=True))
+        mine = {a["id"] for a in self.walk("/api/asset-assignments", employee_id=str(emp.id))}
+        self.assertTrue(set(ids) <= mine)
+        # Recovery deductions: pending vs decided, both cursor-walkable.
+        made = []
+        for _ in range(3):
+            r = self.client.post("/api/asset-recovery-deductions", json={
+                "employee_id": str(emp.id), "amount": 100, "target_period_month": 3, "target_period_year": 2026})
+            self.assertEqual(r.status_code, 201, r.text)
+            made.append(r.json()["id"])
+        r = self.client.patch(f"/api/asset-recovery-deductions/{made[0]}/decision", json={"status": "rejected"})
+        self.assertEqual(r.status_code, 200, r.text)
+        open_ids = {d["id"] for d in self.walk("/api/asset-recovery-deductions", open_only="true")}
+        hist = self.walk("/api/asset-recovery-deductions", history="true")
+        self.assertEqual(set(made[1:]) & open_ids, set(made[1:]))
+        self.assertIn(made[0], {d["id"] for d in hist})
+        self.assertFalse(open_ids & {d["id"] for d in hist})
+        everything = self.walk("/api/asset-recovery-deductions")
+        self.assertEqual(len(everything), len({d["id"] for d in everything}))
+        # Asset requests + document records walk without repeats.
+        for path in ("/api/asset-requests", "/api/document-records"):
+            rows = self.walk(path)
+            self.assertEqual(len(rows), len({x["id"] for x in rows}), path)
+        # A garbage cursor is a 400, not a 500.
+        for path in ("/api/asset-inventory", "/api/asset-assignments", "/api/asset-requests",
+                     "/api/asset-recovery-deductions", "/api/document-records"):
+            self.assertEqual(self.client.get(path, params={"cursor": "%%bad"}).status_code, 400, path)
 
 
 if __name__ == "__main__":

@@ -20,13 +20,14 @@ import io
 import re
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from typing import Annotated
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import delete, func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from .. import crud, models
+from .. import crud, models, soft_delete
 from ..database import get_db
 from ..deps import get_current_user, require_permission
 
@@ -325,15 +326,14 @@ def replace_custom_module_assignments(
 
 @router.delete("/custom-modules/{module_id}", status_code=204)
 def delete_custom_module(
-    module_id: uuid.UUID, db: Session = Depends(get_db), current_user: models.User = Depends(_ADMIN)
+    module_id: uuid.UUID, reason: Annotated[str | None, Query(max_length=500)] = None,
+    db: Session = Depends(get_db), current_user: models.User = Depends(_ADMIN)
 ):
     _require_tables(db)
     module = _get_module(db, current_user.company_id, module_id)
     name = module.name
-    db.execute(delete(models.CustomModuleRecord).where(models.CustomModuleRecord.module_id == module.id))
-    db.execute(delete(models.CustomModuleAssignment).where(models.CustomModuleAssignment.module_id == module.id))
-    db.delete(module)
-    _audit(db, current_user, "delete", "custom_module", module_id, {"name": name})
+    soft_delete.mark_deleted(db, module, reason, current_user.id)  # records / assignments stay for a restore
+    _audit(db, current_user, "soft_delete", "custom_module", module_id, {"name": name, "reason": reason})
     db.commit()
     return Response(status_code=204)
 
@@ -445,13 +445,14 @@ def decide_module_record(
 
 @router.delete("/custom-modules/{module_id}/records/{record_id}", status_code=204)
 def delete_module_record(
-    module_id: uuid.UUID, record_id: uuid.UUID,
+    module_id: uuid.UUID, record_id: uuid.UUID, reason: Annotated[str | None, Query(max_length=500)] = None,
     db: Session = Depends(get_db), current_user: models.User = Depends(get_current_user),
 ):
     module, _held = _require_action(db, current_user, module_id, "delete")
     record = _get_record(db, module, record_id)
-    db.delete(record)
-    _audit(db, current_user, "delete", "custom_module_record", record_id, {"title": record.title})
+    soft_delete.mark_deleted(db, record, reason, current_user.id)
+    _audit(db, current_user, "soft_delete", "custom_module_record", record_id,
+           {"title": record.title, "reason": reason})
     db.commit()
     return Response(status_code=204)
 

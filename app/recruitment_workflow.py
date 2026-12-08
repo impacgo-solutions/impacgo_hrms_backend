@@ -23,15 +23,17 @@ approval engine (Administration > Approval Workflows)."""
 from __future__ import annotations
 
 import datetime
+import json
 import re
 import uuid
 from dataclasses import dataclass
+from typing import Any, Callable
 
 from fastapi import HTTPException
-from sqlalchemy import func, or_, select, update
-from sqlalchemy.orm import Session
+from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy.orm import Session, selectinload
 
-from . import approval_engine, crud, form_config, models, notification_settings
+from . import approval_engine, crud, form_config, models, notification_settings, soft_delete
 
 # ── vocabularies ────────────────────────────────────────────────────────────
 
@@ -282,7 +284,8 @@ def _sync_candidate_sources(ctx: Ctx, labels: list[str]) -> None:
         if r.is_system:
             r.is_active = False
         else:
-            ctx.db.delete(r)
+            soft_delete.mark_deleted(ctx.db, r, "removed from the source list",
+                                     ctx.user.id if ctx.user is not None else None)
     ctx.db.flush()
     form_config.invalidate(ctx.db)
 
@@ -621,6 +624,10 @@ def _emp_ref(db: Session, emp_id) -> dict | None:
     emp = db.get(models.Employee, emp_id)
     if emp is None:
         return None
+    # Strong ref for the session's life (identity map is weak): repeat
+    # lookups of the same employee stop re-querying -- see
+    # crud.employee_display_name.
+    db.info.setdefault("_employee_keepalive", {})[emp.id] = emp
     return {"id": str(emp.id), "name": crud._full_name(emp), "code": getattr(emp, "employee_code", None)}
 
 
@@ -773,8 +780,112 @@ def requisition_out(ctx: Ctx, r: models.HiringRequisition, *, detail: bool = Fal
     return out
 
 
+# ── Keyset (cursor) paging for the /api/recruitment lists ───────────────────
+# Performance & Scalability Guide s2 / s10 ("Pagination: Cursor-based"). Each
+# list orders by a few sort keys and finally id ASC (the tie-breaker); the
+# opaque cursor (crud.encode_cursor) carries the last returned row's sort
+# values + id, and the next page is "rows strictly after it" in exactly that
+# order. Sort keys may be NULL, which a row-value comparison can't express,
+# so the predicate is split per key and puts NULLs exactly where the ORDER BY
+# does (NULLS FIRST / NULLS LAST). limit/offset (+ total) keep working for
+# older clients; every response also carries next_cursor (None at the end).
+
+@dataclass(frozen=True)
+class SortKey:
+    col: Any  # mapped column attribute (models.X.col)
+    desc: bool = False
+    # Spelled out on every key (Postgres defaults: DESC -> NULLS FIRST, ASC ->
+    # NULLS LAST) so the ORDER BY and the cursor predicate can't disagree.
+    nulls_first: bool = False
+
+    def order(self):
+        o = self.col.desc() if self.desc else self.col.asc()
+        return o.nulls_first() if self.nulls_first else o.nulls_last()
+
+
+def _key_dump(v):
+    return v.isoformat() if isinstance(v, (datetime.date, datetime.datetime)) else v
+
+
+def _key_load(col, v):
+    if v is None:
+        return None
+    py = col.expression.type.python_type
+    if py is datetime.datetime:
+        return datetime.datetime.fromisoformat(v)
+    if py is datetime.date:
+        return datetime.date.fromisoformat(v)
+    if py is int and isinstance(v, int) and not isinstance(v, bool):
+        return v
+    if py is str and isinstance(v, str):
+        return v
+    raise ValueError(f"bad cursor value for {col.key}")
+
+
+def keyset_order(keys: tuple[SortKey, ...], id_col) -> list:
+    return [k.order() for k in keys] + [id_col.asc()]
+
+
+def keyset_cursor(keys: tuple[SortKey, ...], row) -> str:
+    """Opaque cursor of [row]'s position in the keyset order."""
+    return crud.encode_cursor(json.dumps([_key_dump(getattr(row, k.col.key)) for k in keys],
+                                         separators=(",", ":")), row.id)
+
+
+def keyset_after(keys: tuple[SortKey, ...], id_col, cursor: str):
+    """WHERE clause: rows strictly after [cursor] in keyset_order(keys).
+    Raises crud.InvalidCursor (routers answer 400) for a cursor that can't
+    be decoded or doesn't fit these keys."""
+    key, last_id = crud.decode_cursor(cursor)
+    try:
+        raw = json.loads(key)
+        if not isinstance(raw, list) or len(raw) != len(keys):
+            raise ValueError("cursor shape")
+        vals = [_key_load(k.col, v) for k, v in zip(keys, raw)]
+    except (TypeError, ValueError) as exc:
+        raise crud.InvalidCursor("Invalid pagination cursor") from exc
+    branches, equal = [], []
+    for k, v in zip(keys, vals):
+        c = k.col
+        if v is None:
+            # Past a NULL only non-NULLs remain (NULLS FIRST), or nothing.
+            strict = c.is_not(None) if k.nulls_first else None
+            same = c.is_(None)
+        else:
+            strict = c < v if k.desc else c > v
+            if not k.nulls_first:  # NULLs come after every value
+                strict = or_(strict, c.is_(None))
+            same = c == v
+        if strict is not None:
+            branches.append(and_(*equal, strict))
+        equal.append(same)
+    branches.append(and_(*equal, id_col > last_id))
+    return or_(*branches)
+
+
+def keyset_page(db: Session, q, keys: tuple[SortKey, ...], id_col, *, limit: int, offset: int = 0,
+                cursor: str | None = None) -> tuple[list, str | None]:
+    """One page of [q] (filters applied, no ORDER BY) in keyset order: after
+    [cursor] when given, else from [offset]. Returns (rows, next_cursor)."""
+    if cursor:
+        q = q.where(keyset_after(keys, id_col, cursor))
+    elif offset:
+        q = q.offset(offset)
+    rows = db.scalars(q.order_by(*keyset_order(keys, id_col)).limit(limit + 1)).all()
+    return rows[:limit], (keyset_cursor(keys, rows[limit - 1]) if len(rows) > limit else None)
+
+
+_REQ_KEYS = (SortKey(models.HiringRequisition.created_at, desc=True, nulls_first=False),
+             SortKey(models.HiringRequisition.decided_at, desc=True, nulls_first=False))
+# Without view access requisitions are filtered per row in Python: scanned
+# in batches of this size, at most _REQ_SCAN_CAP rows per request (then the
+# page may come back short, with next_cursor = the last row scanned).
+_REQ_SCAN_BATCH = 200
+_REQ_SCAN_CAP = 2000
+
+
 def list_requisitions(ctx: Ctx, *, status: list[str] | None = None, search: str | None = None,
-                      department_id=None, limit: int = 50, offset: int = 0) -> dict:
+                      department_id=None, limit: int = 50, offset: int = 0, cursor: str | None = None) -> dict:
     db = ctx.db
     q = (select(models.HiringRequisition)
          .join(models.Employee, models.Employee.id == models.HiringRequisition.requested_by)
@@ -789,12 +900,55 @@ def list_requisitions(ctx: Ctx, *, status: list[str] | None = None, search: str 
         q = q.where(models.HiringRequisition.department_id == department_id)
     if search:
         q = q.where(models.HiringRequisition.designation_title.ilike(f"%{search.strip()}%"))
-    rows = db.scalars(q.order_by(models.HiringRequisition.created_at.desc().nulls_last(),
-                                 models.HiringRequisition.decided_at.desc().nulls_last())).all()
-    if not ctx.can_view:
-        rows = [r for r in rows if can_view_requisition(ctx, r)]
-    total = len(rows)
-    return {"items": [requisition_out(ctx, r) for r in rows[offset:offset + limit]], "total": total}
+    # Order: created_at DESC NULLS LAST, decided_at DESC NULLS LAST, id --
+    # the id tie-breaker keeps offset and cursor pages from repeating or
+    # skipping a row.
+    hr = models.HiringRequisition
+    if ctx.can_view:
+        # Page + count in SQL (was: every row loaded, then sliced).
+        total = db.scalar(select(func.count()).select_from(q.subquery())) or 0
+        rows, next_cursor = keyset_page(db, q, _REQ_KEYS, hr.id, limit=limit, offset=offset, cursor=cursor)
+        return {"items": [requisition_out(ctx, r) for r in rows], "total": total, "next_cursor": next_cursor}
+    # Without view access the visible set needs the per-row approver check
+    # (can_view_requisition); SQL bounds it to own + pending rows. Scan those
+    # in keyset batches until the page is full and one more visible row is
+    # found (-> next_cursor = the page's last row), the rows run out
+    # (-> None), or _REQ_SCAN_CAP rows were checked (-> a short page whose
+    # next_cursor is the last row SCANNED, so the walk resumes past the
+    # rows already rejected). offset (legacy) counts visible rows.
+    items: list = []
+    next_cursor = None
+    after, skip, scanned = cursor, (0 if cursor else offset), 0
+    ordered = q.order_by(*keyset_order(_REQ_KEYS, hr.id))
+    while True:
+        batch_q = ordered.where(keyset_after(_REQ_KEYS, hr.id, after)) if after else ordered
+        batch = db.scalars(batch_q.limit(_REQ_SCAN_BATCH)).all()
+        full = False
+        for r in batch:
+            if not can_view_requisition(ctx, r):
+                continue
+            if skip:
+                skip -= 1
+            elif len(items) == limit:
+                full = True
+                break
+            else:
+                items.append(r)
+        if full:
+            next_cursor = keyset_cursor(_REQ_KEYS, items[-1])
+            break
+        scanned += len(batch)
+        if len(batch) < _REQ_SCAN_BATCH:
+            break
+        after = keyset_cursor(_REQ_KEYS, batch[-1])
+        if scanned >= _REQ_SCAN_CAP:
+            next_cursor = after
+            break
+    # The visible total needs the same per-row check over every candidate
+    # row: computed for the first page (and legacy offset pages) only; cursor
+    # pages answer None and clients keep the first page's total.
+    total = None if cursor else sum(1 for r in db.scalars(q).all() if can_view_requisition(ctx, r))
+    return {"items": [requisition_out(ctx, r) for r in items], "total": total, "next_cursor": next_cursor}
 
 
 def _apply_requisition_fields(ctx: Ctx, r: models.HiringRequisition, data: dict) -> None:
@@ -1096,7 +1250,7 @@ def _opening_counts(db: Session, opening_ids) -> dict:
 
 
 def list_openings(ctx: Ctx, *, status: list[str] | None = None, department_id=None, branch_id=None,
-                  search: str | None = None, limit: int = 50, offset: int = 0) -> dict:
+                  search: str | None = None, limit: int = 50, offset: int = 0, cursor: str | None = None) -> dict:
     db = ctx.db
     q = select(models.JobOpening).where(models.JobOpening.company_id == ctx.company_id,
                                         models.JobOpening.deleted_at.is_(None))
@@ -1112,10 +1266,16 @@ def list_openings(ctx: Ctx, *, status: list[str] | None = None, department_id=No
     if search:
         q = q.where(models.JobOpening.title.ilike(f"%{search.strip()}%"))
     total = db.scalar(select(func.count()).select_from(q.subquery())) or 0
-    rows = db.scalars(q.order_by(models.JobOpening.posted_date.desc(), models.JobOpening.title)
-                      .limit(limit).offset(offset)).all()
+    rows, next_cursor = keyset_page(db, q, _OPENING_KEYS, models.JobOpening.id,
+                                    limit=limit, offset=offset, cursor=cursor)
     counts = _opening_counts(db, [o.id for o in rows])
-    return {"items": [opening_out(ctx, o, counts.get(o.id, {})) for o in rows], "total": total}
+    return {"items": [opening_out(ctx, o, counts.get(o.id, {})) for o in rows], "total": total,
+            "next_cursor": next_cursor}
+
+
+# posted_date DESC (NULLS FIRST, the Postgres default it always used), title, id.
+_OPENING_KEYS = (SortKey(models.JobOpening.posted_date, desc=True, nulls_first=True),
+                 SortKey(models.JobOpening.title, nulls_first=False))
 
 
 _OPENING_FIELDS = (
@@ -1621,7 +1781,7 @@ def application_out(ctx: Ctx, a: models.JobApplication, *, detail: bool = False)
 def list_applications(ctx: Ctx, *, opening_id=None, status: list[str] | None = None, source: str | None = None,
                       owner_id=None, search: str | None = None, department_id=None, date_from=None, date_to=None,
                       exp_min: float | None = None, exp_max: float | None = None,
-                      limit: int = 50, offset: int = 0) -> dict:
+                      limit: int = 50, offset: int = 0, cursor: str | None = None) -> dict:
     ctx.require_view()
     q = (select(models.JobApplication)
          .join(models.JobOpening, models.JobOpening.id == models.JobApplication.opening_id)
@@ -1649,9 +1809,12 @@ def list_applications(ctx: Ctx, *, opening_id=None, status: list[str] | None = N
     if exp_max is not None:
         q = q.where(models.Candidate.years_experience <= exp_max)
     total = ctx.db.scalar(select(func.count()).select_from(q.subquery())) or 0
-    rows = ctx.db.scalars(q.order_by(models.JobApplication.current_stage_entered_at.desc().nulls_last())
-                          .limit(limit).offset(offset)).all()
-    return {"items": [application_out(ctx, a) for a in rows], "total": total}
+    rows, next_cursor = keyset_page(ctx.db, q, _APPLICATION_KEYS, models.JobApplication.id,
+                                    limit=limit, offset=offset, cursor=cursor)
+    return {"items": [application_out(ctx, a) for a in rows], "total": total, "next_cursor": next_cursor}
+
+
+_APPLICATION_KEYS = (SortKey(models.JobApplication.current_stage_entered_at, desc=True, nulls_first=False),)
 
 
 def pipeline(ctx: Ctx, *, opening_id=None, search: str | None = None, source: str | None = None,
@@ -2261,7 +2424,7 @@ def feedback_out(ctx: Ctx, f: models.InterviewFeedback) -> dict:
 
 def list_interviews(ctx: Ctx, *, mine: bool = False, status: list[str] | None = None, application_id=None,
                     opening_id=None, interviewer_id=None, date_from=None, date_to=None,
-                    limit: int = 50, offset: int = 0) -> dict:
+                    limit: int = 50, offset: int = 0, cursor: str | None = None) -> dict:
     q = (select(models.Interview)
          .join(models.JobApplication, models.JobApplication.id == models.Interview.application_id)
          .join(models.JobOpening, models.JobOpening.id == models.JobApplication.opening_id)
@@ -2284,8 +2447,21 @@ def list_interviews(ctx: Ctx, *, mine: bool = False, status: list[str] | None = 
     if date_to:
         q = q.where(models.Interview.scheduled_at < datetime.datetime.combine(date_to + datetime.timedelta(days=1), datetime.time.min, datetime.timezone.utc))
     total = ctx.db.scalar(select(func.count()).select_from(q.subquery())) or 0
-    rows = ctx.db.scalars(q.order_by(models.Interview.scheduled_at.desc()).limit(limit).offset(offset)).all()
-    return {"items": [interview_out(ctx, i) for i in rows], "total": total}
+    # Everything interview_out walks per interview, loaded once for the page
+    # (application + candidate + opening, round, participants, feedback) --
+    # it used to lazy-load each per interview (~11 queries a row).
+    rows, next_cursor = keyset_page(ctx.db, q.options(
+        selectinload(models.Interview.application).selectinload(models.JobApplication.candidate),
+        selectinload(models.Interview.application).selectinload(models.JobApplication.opening),
+        selectinload(models.Interview.round),
+        selectinload(models.Interview.participants),
+        selectinload(models.Interview.feedback_entries),
+    ), _INTERVIEW_KEYS, models.Interview.id, limit=limit, offset=offset, cursor=cursor)
+    return {"items": [interview_out(ctx, i) for i in rows], "total": total, "next_cursor": next_cursor}
+
+
+# scheduled_at DESC (NULLS FIRST, the Postgres default it always used), id.
+_INTERVIEW_KEYS = (SortKey(models.Interview.scheduled_at, desc=True, nulls_first=True),)
 
 
 def _parse_dt(v, label: str) -> datetime.datetime:

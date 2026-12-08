@@ -34,6 +34,19 @@ class Settings(BaseSettings):
     session_remember_days: int = 30
     uploads_dir: str = "uploads"
 
+    # Where background report exports (app/report_export_jobs.py) keep their
+    # finished files -- app/export_storage.py. "local" (default): under
+    # UPLOADS_DIR/_report_exports, exactly as before. "s3": any
+    # S3-compatible object store (AWS S3, MinIO, R2, ...); needs boto3 and the
+    # bucket below. Downloads still go through the owner-only API endpoint.
+    export_storage_backend: str = "local"
+    export_s3_bucket: str = ""
+    export_s3_prefix: str = "report-exports"
+    export_s3_endpoint_url: str = ""   # blank = AWS; set for MinIO / R2 / ...
+    export_s3_region: str = ""
+    export_s3_access_key_id: str = ""  # blank = boto3's default credential chain
+    export_s3_secret_access_key: str = ""
+
     # Deployment environment (APP_ENV). Anything other than dev/development/
     # local/test is treated as a real deployment: the API refuses to start
     # with the insecure default JWT secret, and refuses CORS_ORIGINS=* unless
@@ -194,12 +207,25 @@ class Settings(BaseSettings):
     db_statement_timeout_ms: int = 30000
     db_lock_timeout_ms: int = 5000
     db_idle_in_transaction_timeout_ms: int = 60000
+    # Query / API timing (middleware/perf_monitor.py). Server-Timing headers,
+    # per-route stats at GET /api/super-admin/perf/routes, and WARNING logs
+    # for slow requests / slow statements / N+1-looking request (0 = off).
+    perf_monitor_enabled: bool = True
+    slow_request_ms: int = 1000
+    slow_query_ms: int = 300
+    many_queries_warn: int = 100
     # Launch headless Chromium once at startup to verify PDF rendering works
     # (logs a loud error if not; never blocks startup). See template_rendering.py.
     pdf_browser_startup_check: bool = True
     # Extra hosts (comma-separated) whose images/fonts/stylesheets PDF
     # rendering may fetch; everything else except the company logo is blocked.
     pdf_allowed_asset_hosts: str = ""
+    # Keycloak admin client (app/keycloak_provision.py reads these names itself, from the environment or .env; they are declared here
+    # only because this Settings class rejects .env keys it does not know). Empty = not configured.
+    keycloak_issuer: str = ""
+    keycloak_admin_client_id: str = ""
+    keycloak_admin_client_secret: str = ""
+    keycloak_provision: str = "optional"
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8")
 

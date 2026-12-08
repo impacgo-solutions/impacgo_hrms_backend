@@ -274,7 +274,8 @@ class TravelFormConfigTests(unittest.TestCase):
         draft = self.trip(save_as_draft=True, itinerary=[leg(days=70)], costing=[], custom_fields={"cost_code": "D"})
         api.delete_travel_request(draft.id, db=self.db, current_user=self.me)
         left = self.db.scalars(select(models.CustomFieldValue).where(models.CustomFieldValue.entity_id == draft.id)).all()
-        self.assertEqual(left, [])
+        self.assertEqual(len(left), 1, "soft delete keeps the custom values for a restore")
+        self.assertEqual(self.db.get(models.TravelRequestModel, draft.id).deleted_at is not None, True)
 
     # ── custom fields: expense_claim ────────────────────────────────────────
     def claim_fields(self):

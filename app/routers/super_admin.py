@@ -98,6 +98,23 @@ def get_super_admin_profile(admin: models.AdminUser = Depends(require_super_admi
     return admin
 
 
+@router.get("/super-admin/perf/routes")
+def get_perf_route_stats(
+    min_count: int = Query(1, ge=1),
+    limit: int = Query(100, ge=1, le=500),
+    reset: bool = False,
+    admin: models.AdminUser = Depends(require_super_admin),
+):
+    """Per-route API timings since start-up (this worker process only),
+    slowest p95 first -- see middleware/perf_monitor.py."""
+    from ..middleware import perf_monitor
+
+    rows = perf_monitor.route_stats(min_count=min_count, limit=limit)
+    if reset:
+        perf_monitor.reset_stats()
+    return {"routes": rows}
+
+
 @router.post("/super-admin/change-password")
 def change_super_admin_password(
     payload: schemas.SuperAdminChangePasswordRequest,
@@ -149,6 +166,8 @@ def create_super_admin_user(
 ):
     if crud.find_admin_user_by_email(db, payload.email) is not None:
         raise HTTPException(status_code=409, detail="Email already in use")
+    if crud.email_belongs_to_deleted_user(db, payload.email):
+        raise HTTPException(status_code=409, detail="This email belongs to a deleted user; restore that user instead")
     created = crud.create_super_admin_user(db, payload.full_name, payload.email, payload.password)
     crud.create_platform_audit_log(db, _admin, "super_admin_create", changes={"email": created.email})
     try:
@@ -186,6 +205,8 @@ def create_hrms_admin(
         select(models.PublicUser.id).where(func.lower(models.PublicUser.email) == email)
     ) is not None or crud.find_admin_user_by_email(db, email) is not None:
         raise HTTPException(status_code=409, detail="This email already has an HRMS login")
+    if crud.email_belongs_to_deleted_user(db, email):
+        raise HTTPException(status_code=409, detail="This email belongs to a deleted user; restore that user instead")
     try:
         tenant = crud.create_hrms_admin(db, payload)
         crud.create_platform_audit_log(

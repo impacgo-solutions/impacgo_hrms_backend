@@ -2,8 +2,9 @@ import datetime as _dt
 import uuid
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
-from sqlalchemy import select
+from typing import Annotated
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from .. import attendance_rules, crud, leave_policy, models, schemas
@@ -199,15 +200,48 @@ def list_leave_requests(
     offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
+    # Server-side slices for the Leave screen (Performance & Scalability
+    # Guide s1/s2). Plain defaults: approval_inbox calls this handler directly.
+    employee_id: uuid.UUID | None = None,
+    open_only: bool = False,
+    history: bool = False,
+    ends_on_or_after: _dt.date | None = None,
+    cursor: str | None = None,
+    response: Response = None,
+    # One request by id (a notification deep link to a row not loaded yet);
+    # visibility rules unchanged.
+    id: uuid.UUID | None = None,
+    # Server-side search: employee name / code, leave type, and a date range
+    # (requests overlapping [from_date, to_date]).
+    q: str | None = None,
+    leave_type_id: uuid.UUID | None = None,
+    from_date: _dt.date | None = None,
+    to_date: _dt.date | None = None,
 ):
+    """A full page carries the next page's keyset cursor in the
+    X-Next-Cursor header; no header = last page."""
     # An org-wide leave administrator decides any leave (N-07 / M-08), so
     # they see every leave request of the company.
     visible_ids = None if leave_policy.is_leave_admin(db, current_user) \
         else crud.get_visible_employee_ids_for_requests(db, current_user, "leave_request")
-    rows = crud.list_leave_requests(
-        db, current_user.company_id, status=status, employee_ids=visible_ids,
-        limit=limit, offset=offset,
-    )
+    if employee_id is not None:
+        # Narrow to one employee -- never beyond what the caller may see.
+        if visible_ids is not None and employee_id not in set(visible_ids):
+            return []
+        visible_ids = [employee_id]
+    try:
+        rows = crud.list_leave_requests(
+            db, current_user.company_id, status=status, employee_ids=visible_ids,
+            limit=limit, offset=offset, open_only=open_only, history=history,
+            ends_on_or_after=ends_on_or_after, cursor=cursor, record_id=id,
+            search=q, leave_type_id=leave_type_id, from_date=from_date, to_date=to_date,
+        )
+    except crud.InvalidCursor as exc:
+        raise HTTPException(status_code=400, detail="Invalid pagination cursor") from exc
+    if isinstance(response, Response) and limit is not None and rows and len(rows) == limit:
+        last = rows[-1]
+        response.headers["X-Next-Cursor"] = crud.encode_cursor(last.from_date.isoformat(), last.id)
+        response.headers["Access-Control-Expose-Headers"] = "X-Next-Cursor"
     # Bulk-resolve every name and certificate list this whole page needs in
     # 2 queries total instead of up to 4 per row (see
     # crud.employee_display_names_bulk's docstring for why this matters at
@@ -880,24 +914,23 @@ def update_leave_type(
 @router.delete("/leave-types/{leave_type_id}", status_code=204)
 def delete_leave_type(
     leave_type_id: uuid.UUID,
+    reason: Annotated[str | None, Query(max_length=500)] = None,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(require_leave_admin),
 ):
     if leave_policy.find_leave_type(db, current_user.company_id, leave_type_id=leave_type_id) is None:
         raise HTTPException(status_code=404, detail="Leave type not found")
     try:
-        found = crud.delete_leave_type(db, leave_type_id)
-        if found:
-            # Its (unused -- no request references the type) allocations go too.
-            for alloc in db.scalars(select(models.LeaveAllocation).where(
-                    models.LeaveAllocation.leave_type_id == leave_type_id)):
-                db.delete(alloc)
+        # Its (unused -- no request references the type) allocations stay in the
+        # table untouched (leave ledger); they follow the type if it is restored.
+        found = crud.delete_leave_type(db, leave_type_id, reason)
     except ValueError as exc:
         db.rollback()
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     if not found:
         raise HTTPException(status_code=404, detail="Leave type not found")
-    crud.create_audit_log(db, current_user.company_id, current_user.id, "delete", "leave_type", leave_type_id)
+    crud.create_audit_log(db, current_user.company_id, current_user.id, "soft_delete", "leave_type", leave_type_id,
+                          changes={"reason": reason})
     db.commit()
 
 
@@ -906,6 +939,8 @@ def list_leave_balances(
     limit: int | None = Query(default=DEFAULT_LIST_LIMIT, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
     employee_id: uuid.UUID | None = None,
+    q: str | None = None,  # employee name / code
+    leave_type: str | None = None,  # leave type name or code
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
@@ -916,20 +951,24 @@ def list_leave_balances(
     today = crud.company_today(db, current_user.company_id)
     start, end = leave_policy.fiscal_window(db, current_user.company_id, today)
     LA, LT, FY, E = models.LeaveAllocation, models.LeaveType, models.FiscalYear, models.Employee
-    q = (select(LA, LT, E)
+    stmt = (select(LA, LT, E)
          .join(LT, LT.id == LA.leave_type_id)
          .join(E, E.id == LA.employee_id)
          .join(FY, FY.id == LA.fiscal_year_id)
          .where(E.company_id == current_user.company_id, FY.start_date <= today, FY.end_date >= today)
          .order_by(LA.employee_id, LT.name, LA.id))
     if visible_ids is not None:
-        q = q.where(LA.employee_id.in_(visible_ids or [uuid.UUID(int=0)]))
+        stmt = stmt.where(LA.employee_id.in_(visible_ids or [uuid.UUID(int=0)]))
     if employee_id is not None:
-        q = q.where(LA.employee_id == employee_id)
+        stmt = stmt.where(LA.employee_id == employee_id)
+    stmt = crud._employee_search_clause(stmt, q)
+    if (leave_type or "").strip():
+        lt_pat = f"%{crud.escape_like(leave_type.strip())}%"
+        stmt = stmt.where(or_(LT.name.ilike(lt_pat, escape="\\"), LT.code.ilike(lt_pat, escape="\\")))
     # Allocations of a leave type the employee's employment type isn't
     # eligible for (contract employees, by default) have no balance --
     # filtered BEFORE paging, so a page is never short.
-    rows = [(la, lt) for la, lt, e in db.execute(q).all() if crud.leave_type_applies(e, lt)]
+    rows = [(la, lt) for la, lt, e in db.execute(stmt).all() if crud.leave_type_applies(e, lt)]
     rows = rows[offset:] if limit is None else rows[offset:offset + limit]
     pending = _pending_by_employee_type(db, {la.employee_id for la, _ in rows}, start, end)
     return [_balance_out(la, lt, pending.get((la.employee_id, la.leave_type_id), 0.0)) for la, lt in rows]

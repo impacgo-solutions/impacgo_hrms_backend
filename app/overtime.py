@@ -115,15 +115,17 @@ def hours_between(start_time: datetime.time, end_time: datetime.time) -> float:
     return round(minutes / 60, 2)
 
 
-def end_time_of(db: Session, request: "models.OvertimeRequest") -> datetime.time | None:
+def end_time_of(db: Session, request: "models.OvertimeRequest", tz: datetime.tzinfo | None = None) -> datetime.time | None:
     """The request's End Time; for rows made before End Time was stored, the
-    end of its approved window (company local time)."""
+    end of its approved window (company local time). Pass [tz] (the company's
+    timezone) when calling it per row of a list -- saves two lookups a row."""
     if request.end_time is not None:
         return request.end_time
     if request.planned_end is None:
         return None
-    employee = db.get(models.Employee, request.employee_id)
-    tz = crud.company_tzinfo(db, employee.company_id) if employee else datetime.timezone.utc
+    if tz is None:
+        employee = db.get(models.Employee, request.employee_id)
+        tz = crud.company_tzinfo(db, employee.company_id) if employee else datetime.timezone.utc
     return request.planned_end.astimezone(tz).time()
 
 
@@ -269,6 +271,34 @@ def _shift_window(db: Session, company_id: uuid.UUID, employee_id: uuid.UUID, da
     if end <= start:
         end += datetime.timedelta(days=1)
     return start.astimezone(datetime.timezone.utc), end.astimezone(datetime.timezone.utc), label
+
+
+def day_types_bulk(db: Session, company_id: uuid.UUID, pairs) -> dict:
+    """{(branch_id, day): "working" | "holiday" | "weekly_off"} for many
+    (branch, day) pairs in two queries -- exactly day_context(...)["day_type"]
+    (same rules as _working_day: a company-wide or same-branch holiday wins,
+    then the company's weekly off days), for lists such as the Overtime
+    report that used to run day_context once per row (~6 queries a row)."""
+    pairs = set(pairs)
+    if not pairs:
+        return {}
+    days = [d for _b, d in pairs]
+    holidays: dict[datetime.date, set] = {}
+    for h_day, h_branch in db.execute(select(models.Holiday.holiday_date, models.Holiday.branch_id).where(
+            models.Holiday.company_id == company_id,
+            models.Holiday.holiday_date >= min(days), models.Holiday.holiday_date <= max(days))).all():
+        holidays.setdefault(h_day, set()).add(h_branch)
+    off_weekdays = weekly_off.company_off_weekdays(db, company_id)
+    out = {}
+    for branch_id, day in pairs:
+        branches = holidays.get(day, set())
+        if None in branches or branch_id in branches:
+            out[(branch_id, day)] = "holiday"
+        elif weekly_off.is_off(day, off_weekdays):
+            out[(branch_id, day)] = "weekly_off"
+        else:
+            out[(branch_id, day)] = "working"
+    return out
 
 
 def day_context(db: Session, company_id: uuid.UUID, employee: "models.Employee", work_date: datetime.date) -> dict:
@@ -570,7 +600,7 @@ def ensure_ot_component(db: Session, company_id: uuid.UUID) -> "models.SalaryCom
         models.SalaryComponent.company_id == company_id, models.SalaryComponent.code == OT_PAY_CODE))
     if existing is not None:
         return existing
-    return crud.create_salary_component(db, company_id, "Overtime Pay", OT_PAY_CODE, "earning", "flat", True)
+    return crud.create_salary_component(db, company_id, "Overtime Pay", OT_PAY_CODE, "earning", "flat", True, system=True)
 
 
 # ── display ────────────────────────────────────────────────────────────────

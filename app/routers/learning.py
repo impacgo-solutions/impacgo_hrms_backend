@@ -1,6 +1,8 @@
+import datetime as _dt
 import re
+from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy.orm import Session
 
 from .. import crud, form_config, models, schemas
@@ -11,6 +13,16 @@ router = APIRouter(
     prefix="/api", tags=["learning"],
     dependencies=[Depends(require_module_enabled("learning"))],
 )
+
+
+def _set_next_cursor(response, limit, rows, key_of) -> None:
+    """Keyset paging (Perf Guide s2): a full page carries the next page's
+    cursor in X-Next-Cursor; no header = last page. Body stays a plain list.
+    `response` is None when a handler is called directly as a function."""
+    if isinstance(response, Response) and limit is not None and rows and len(rows) == limit:
+        last = rows[-1]
+        response.headers["X-Next-Cursor"] = crud.encode_cursor(key_of(last), last.id)
+        response.headers["Access-Control-Expose-Headers"] = "X-Next-Cursor"
 
 
 def _parse_duration_hours(duration: str) -> float | None:
@@ -31,11 +43,13 @@ def _parse_duration_hours(duration: str) -> float | None:
 
 @router.get("/courses", response_model=list[schemas.CourseOut])
 def list_courses(
+    q: str | None = Query(default=None, max_length=200),
+    category: str | None = Query(default=None, max_length=60),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
     company = db.get(models.Company, current_user.company_id)
-    courses = crud.list_training_courses(db, company.id)
+    courses = crud.list_training_courses(db, company.id, search=q, category=category)
     stats = crud.course_enrollment_stats(db, [c.id for c in courses])
     custom = form_config.load_custom_values(db, company.id, "course", [c.id for c in courses])
     return [
@@ -72,12 +86,23 @@ def list_certifications(
     offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
+    cursor: str | None = None,
+    q: str | None = Query(default=None, max_length=200),
+    status: Literal["active", "expiring_soon", "expired", "valid"] | None = None,
+    response: Response = None,
 ):
     company = db.get(models.Company, current_user.company_id)
-    return [
-        _certification_out(c)
-        for c in crud.list_certifications(db, company.id, limit=limit, offset=offset)
-    ]
+    try:
+        rows = crud.list_certifications(
+            db, company.id, limit=limit, offset=offset, cursor=cursor, search=q, status=status,
+        )
+    except crud.InvalidCursor as exc:
+        raise HTTPException(status_code=400, detail="Invalid pagination cursor") from exc
+    _set_next_cursor(
+        response, limit, rows,
+        lambda c: (c.expiry_date or crud.CERTIFICATION_NO_EXPIRY_SORT).isoformat(),
+    )
+    return [_certification_out(c) for c in rows]
 
 
 @router.post(
@@ -156,9 +181,27 @@ def list_training_sessions(
     offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
+    cursor: str | None = None,
+    # Training Calendar slices: "upcoming" = session_date >= today
+    # (ascending), "past" = session_date < today (newest first); omitted =
+    # every session, ascending (legacy). `today` = the client's local date
+    # (defaults to the server's).
+    when: Literal["upcoming", "past"] | None = None,
+    today: _dt.date | None = None,
+    response: Response = None,
 ):
     company = db.get(models.Company, current_user.company_id)
-    return crud.list_training_sessions(db, company.id, limit=limit, offset=offset)
+    pivot = today if isinstance(today, _dt.date) else _dt.date.today()
+    try:
+        rows = crud.list_training_sessions(
+            db, company.id, limit=limit, offset=offset, cursor=cursor,
+            upcoming_from=pivot if when == "upcoming" else None,
+            past_before=pivot if when == "past" else None,
+        )
+    except crud.InvalidCursor as exc:
+        raise HTTPException(status_code=400, detail="Invalid pagination cursor") from exc
+    _set_next_cursor(response, limit, rows, lambda t: t.session_date.isoformat())
+    return rows
 
 
 @router.post(

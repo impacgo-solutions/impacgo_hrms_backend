@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from .. import auth_state, crud, models, role_tiers, schemas, security
+from .. import auth_state, crud, keycloak_sync, models, role_tiers, schemas, security, user_soft_delete
 from ..database import get_db, get_session_tenant_slug
 from ..deps import DEFAULT_LIST_LIMIT, require_permission
 
@@ -15,6 +15,10 @@ router = APIRouter(prefix="/api/users", tags=["users"])
 def list_users(
     limit: int | None = Query(default=DEFAULT_LIST_LIMIT, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
+    # Optional server-side filters (all narrow the same company-scoped list).
+    q: str | None = Query(default=None, max_length=100),
+    role: str | None = Query(default=None, max_length=80),
+    active: bool | None = Query(default=None),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(require_permission("system_settings_rbac")),
 ):
@@ -30,8 +34,40 @@ def list_users(
             ),
             status=u.status,
         )
-        for u in crud.list_users(db, current_user.company_id, limit=limit, offset=offset)
+        for u in crud.list_users(db, current_user.company_id, limit=limit, offset=offset,
+                                 search=q, role=role, active=active)
     ]
+
+
+@router.get("/deleted")
+def list_deleted_users(
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_permission("system_settings_rbac")),
+) -> list[dict]:
+    """Soft-deleted users of this organization (Phase 3), newest delete first. Never returns password hashes."""
+    return user_soft_delete.list_deleted_users(db, current_user.company_id)
+
+
+@router.delete("/{user_id}")
+def delete_user(
+    user_id: uuid.UUID,
+    reason: str | None = Query(default=None, max_length=500),
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_permission("system_settings_rbac")),
+) -> dict:
+    """Soft delete (Phase 3): the login is hidden everywhere, cannot sign in, its sessions end and its Keycloak
+    account is disabled. 502 (nothing changed) when Keycloak cannot be updated. Undo with POST .../restore."""
+    return user_soft_delete.soft_delete_user(db, current_user, user_id, reason)
+
+
+@router.post("/{user_id}/restore")
+def restore_user(
+    user_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_permission("system_settings_rbac")),
+) -> dict:
+    """Brings a soft-deleted user back (active again). 409 {"code": "email_in_use"} when a live user took the email."""
+    return user_soft_delete.restore_user(db, current_user, user_id)
 
 
 @router.get("/password-reset-required")
@@ -50,7 +86,7 @@ def list_password_reset_required(
     rows = db.execute(
         text(
             "SELECT password_reset_required_at AS flagged_at, id AS user_id, email, employee_id, full_name "
-            "FROM core_users WHERE password_reset_required AND company_id = :cid "
+            "FROM core_users WHERE password_reset_required AND company_id = :cid AND deleted_at IS NULL "
             "ORDER BY password_reset_required_at"
         ),
         {"cid": current_user.company_id},
@@ -89,6 +125,14 @@ def reset_user_password(
     crud.create_audit_log(
         db, current_user.company_id, current_user.id, "reset_password", "user", user_id,
     )
+    # Keycloak must follow (temporary password). If it cannot, nothing changes in either place.
+    try:
+        keycloak_sync.reset_password_or_raise(
+            (user.employee.work_email if user.employee else None) or user.email, payload.new_password,
+            *keycloak_sync.split_name(user.full_name))
+    except HTTPException:
+        db.rollback()
+        raise
     db.commit()
 
 

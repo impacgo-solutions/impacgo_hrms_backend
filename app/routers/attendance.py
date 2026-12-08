@@ -1,12 +1,12 @@
 import uuid
 from datetime import date, datetime, timezone
-from typing import Literal
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from .. import attendance_rules, crud, models, schemas
+from .. import attendance_rules, crud, models, schemas, soft_delete
 from ..database import get_db
 from ..deps import DEFAULT_LIST_LIMIT, get_current_user, require_module_enabled, require_permission
 
@@ -283,6 +283,7 @@ def update_shift(
 @router.delete("/shifts/{shift_id}", status_code=204)
 def delete_shift(
     shift_id: uuid.UUID,
+    reason: Annotated[str | None, Query(max_length=500)] = None,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(require_attendance_admin),
 ):
@@ -292,12 +293,12 @@ def delete_shift(
         raise HTTPException(status_code=404, detail="Shift not found")
 
     try:
-        crud.delete_shift(db, shift)
+        crud.delete_shift(db, shift, reason)
     except ValueError as exc:
         db.rollback()
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
-    crud.create_audit_log(db, company.id, current_user.id, "delete", "shift", shift_id)
+    crud.create_audit_log(db, company.id, current_user.id, "soft_delete", "shift", shift_id)
     crud.queue_shift_change_push(db, company.id, shift_id, employee_ids=[])
     db.commit()
 
@@ -560,6 +561,7 @@ def update_holiday(
 @router.delete("/holidays/{holiday_id}", status_code=204)
 def delete_holiday(
     holiday_id: uuid.UUID,
+    reason: Annotated[str | None, Query(max_length=500)] = None,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(require_attendance_admin),
 ):
@@ -567,9 +569,9 @@ def delete_holiday(
         models.Holiday.id == holiday_id, models.Holiday.company_id == current_user.company_id))
     if holiday is None:
         raise HTTPException(status_code=404, detail="Holiday not found")
-    crud.create_audit_log(db, current_user.company_id, current_user.id, "delete", "holiday", holiday.id,
-                          changes={"date": str(holiday.holiday_date), "name": holiday.name})
-    db.delete(holiday)
+    crud.create_audit_log(db, current_user.company_id, current_user.id, "soft_delete", "holiday", holiday.id,
+                          changes={"date": str(holiday.holiday_date), "name": holiday.name, "reason": reason})
+    soft_delete.mark_deleted(db, holiday, reason, current_user.id)
     db.commit()
 
 
@@ -940,9 +942,20 @@ def list_attendance_records(
     # sort_by is given, desc otherwise.
     sort_by: str | None = None,
     sort_dir: Literal["asc", "desc"] | None = None,
+    # Server-side filters (all optional, only ever narrow the caller's
+    # visible rows): employee name / code, display status label, org units.
+    q: str | None = None,
+    status: str | None = None,
+    department_id: uuid.UUID | None = None,
+    branch_id: uuid.UUID | None = None,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
+    if status is not None and status.strip() not in crud._ATTENDANCE_STATUS_LABELS.values():
+        raise HTTPException(
+            status_code=422,
+            detail=f"status must be one of: {', '.join(crud._ATTENDANCE_STATUS_LABELS.values())}.",
+        )
     if sort_by is not None and sort_by not in crud.ATTENDANCE_SORT_KEYS:
         raise HTTPException(
             status_code=422,
@@ -969,6 +982,7 @@ def list_attendance_records(
             db, company.id, limit=limit, cursor=cursor, employee_ids=visible_ids,
             from_date=from_date, to_date=to_date, active_only=active_only,
             sort_by=sort_by, sort_dir=sort_dir,
+            search=q, status=status, department_id=department_id, branch_id=branch_id,
         )
     except crud.InvalidCursor as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -989,6 +1003,12 @@ def list_attendance_records(
         else:
             item["can_edit"] = scope is None or emp in scope
     return page
+
+
+def _dashboard_cache_scope(db: Session, current_user: models.User) -> str:
+    # Same visibility split as the handler: org-wide callers share one
+    # entry; everyone else gets their own (their visible-employee set).
+    return "all" if crud._is_people_or_payroll_admin(db, current_user) else f"user:{current_user.id}"
 
 
 @router.get("/dashboard/summary", response_model=schemas.DashboardSummaryOut)
@@ -1048,12 +1068,41 @@ def list_regularizations(
     offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
+    # Server-side slices (Performance & Scalability Guide s1/s2). Plain
+    # defaults: approval_inbox calls this handler directly.
+    employee_id: uuid.UUID | None = None,
+    history: bool = False,
+    cursor: str | None = None,
+    response: Response = None,
+    # One request by id (a deep link to a row not loaded yet); visibility
+    # rules unchanged.
+    id: uuid.UUID | None = None,
+    # Server-side search / range (employee name or code; attendance_date).
+    q: str | None = None,
+    from_date: date | None = None,
+    to_date: date | None = None,
 ):
+    """A full page carries the next page's keyset cursor in the
+    X-Next-Cursor header; no header = last page."""
     company = db.get(models.Company, current_user.company_id)
     visible_ids = crud.get_visible_employee_ids_for_requests(db, current_user, "attendance_regularization")
-    rows = crud.list_regularizations(
-        db, company.id, status=status, employee_ids=visible_ids, limit=limit, offset=offset,
-    )
+    if employee_id is not None:
+        # Narrow to one employee -- never beyond what the caller may see.
+        if visible_ids is not None and employee_id not in set(visible_ids):
+            return []
+        visible_ids = [employee_id]
+    try:
+        rows = crud.list_regularizations(
+            db, company.id, status=status, employee_ids=visible_ids, limit=limit, offset=offset,
+            history=history, cursor=cursor, record_id=id,
+            search=q, from_date=from_date, to_date=to_date,
+        )
+    except crud.InvalidCursor as exc:
+        raise HTTPException(status_code=400, detail="Invalid pagination cursor") from exc
+    if isinstance(response, Response) and limit is not None and rows and len(rows) == limit:
+        last = rows[-1]
+        response.headers["X-Next-Cursor"] = crud.encode_cursor(last.attendance_date.isoformat(), last.id)
+        response.headers["Access-Control-Expose-Headers"] = "X-Next-Cursor"
     name_ids = {r.employee_id for r in rows} | {r.approver_id for r in rows if r.approver_id}
     names = crud.employee_display_names_bulk(db, name_ids)
     crud.preload_employees(db, {r.employee_id for r in rows})  # PERF-09: no per-row db.get

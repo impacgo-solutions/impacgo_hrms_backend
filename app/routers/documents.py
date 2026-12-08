@@ -1,7 +1,8 @@
 import datetime
 import uuid
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from typing import Annotated
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile
 from sqlalchemy.orm import Session
 
 from .. import crud, models, schemas
@@ -28,11 +29,12 @@ def _policy_doc_out(d: models.PolicyDocument) -> schemas.PolicyDocOut:
 
 @router.get("/policy-documents", response_model=list[schemas.PolicyDocOut])
 def list_policy_documents(
+    q: Annotated[str | None, Query(max_length=200)] = None,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
     company = db.get(models.Company, current_user.company_id)
-    return [_policy_doc_out(d) for d in crud.list_policy_documents(db, company.id, "policy")]
+    return [_policy_doc_out(d) for d in crud.list_policy_documents(db, company.id, "policy", search=q)]
 
 
 @router.post(
@@ -101,6 +103,7 @@ def upload_document_template(  # API-06: sync def -> threadpool (blocking file/D
 @router.delete("/document-templates/{document_id}", status_code=204)
 def delete_document_template(
     document_id: uuid.UUID,
+    reason: Annotated[str | None, Query(max_length=500)] = None,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(require_permission("benefits_admin")),
 ):
@@ -110,8 +113,9 @@ def delete_document_template(
     document = crud.get_policy_document(db, company.id, document_id, "template")
     if document is None:
         raise HTTPException(status_code=404, detail="Template not found")
-    crud.create_audit_log(db, company.id, current_user.id, "delete", "document_template", document_id)
-    crud.delete_policy_document(db, document_id)
+    crud.create_audit_log(db, company.id, current_user.id, "soft_delete", "document_template", document_id,
+                          changes={"reason": reason})
+    crud.delete_policy_document(db, document_id, reason)
     db.commit()
 
 
@@ -119,14 +123,32 @@ def delete_document_template(
 def list_document_records(
     limit: int | None = Query(default=DEFAULT_LIST_LIMIT, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
+    cursor: str | None = None,
+    q: Annotated[str | None, Query(max_length=200)] = None,
+    type: Annotated[str | None, Query(max_length=120)] = None,
+    status: Annotated[str | None, Query(max_length=15)] = None,
+    response: Response = None,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
+    """Optional q (employee name/code or document type), type and status
+    narrow the list inside the caller's RBAC scope. Newest first. A full page carries the next page's keyset cursor in
+    X-Next-Cursor (Performance & Scalability Guide s2); pass it back as
+    `cursor`. The body stays a plain list."""
     company = db.get(models.Company, current_user.company_id)
     # Role-scoped: admins get all, HR gets their departments, everyone else
     # gets their full downward reporting subtree + self (IC employees get
     # self-only).
     visible_ids = crud.get_visible_employee_ids_for_docs(db, current_user)
-    return crud.list_document_records(
-        db, company.id, employee_ids=visible_ids, limit=limit, offset=offset,
-    )
+    try:
+        rows = crud.list_document_records(
+            db, company.id, employee_ids=visible_ids, limit=limit, offset=offset, cursor=cursor,
+            search=q, document_type=type, status=status,
+        )
+    except crud.InvalidCursor as exc:
+        raise HTTPException(status_code=400, detail="Invalid pagination cursor") from exc
+    if isinstance(response, Response) and limit is not None and rows and len(rows) == limit:
+        last = rows[-1]
+        response.headers["X-Next-Cursor"] = crud.encode_cursor(last.uploaded_on.isoformat(), last.id)
+        response.headers["Access-Control-Expose-Headers"] = "X-Next-Cursor"
+    return rows

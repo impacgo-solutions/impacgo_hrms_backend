@@ -34,7 +34,7 @@ from collections import defaultdict
 from sqlalchemy import delete, false, func, or_, select, update
 from sqlalchemy.orm import Session, selectinload
 
-from . import crud, models, tax_engine, weekly_off
+from . import crud, models, statutory_rules, tax_engine, weekly_off
 
 RUN_DRAFT = "draft"
 RUN_GENERATED = "processed"
@@ -51,9 +51,11 @@ LOAN_EMI_CODE = "LOAN-EMI"
 CARRY_FORWARD_CODE = "DED-CF"
 TDS_CODE = "TDS-EST"
 FREELANCER_TDS_CODE = "TDS-194J"
-ESI_EMPLOYEE_RATE = 0.0075
-ESI_WAGE_CEILING = 21_000.0
+PT_CODE = "PT"
+EMPLOYER_PF_CODE = "PF-ER"
+EMPLOYER_ESI_CODE = "ESI-ER"
 
+FLAG_LOP_LEAVE = "lop_leave"  # flag token "lop_leave:2" = days of approved unpaid leave deducted on the slip
 FLAG_CAPPED = "deductions_capped"
 FLAG_STATUTORY_SHORT = "statutory_shortfall"
 
@@ -115,7 +117,30 @@ def reset_approval(db: Session, run: models.PayrollRun, user_id: uuid.UUID | Non
     _audit(db, run, user_id, "approval_reset", RUN_APPROVED, RUN_GENERATED, {"reason": reason})
 
 
+def review_required(db: Session, company_id: uuid.UUID) -> bool:
+    """Company setting: the run must be sent for approval (preparer ->
+    approver) and locked by someone other than its preparer (finalizer)."""
+    row = db.get(models.CompanySettings, company_id)
+    return bool(getattr(row, "payroll_review_required", False)) if row is not None else False
+
+
+def was_submitted(db: Session, run: models.PayrollRun) -> bool:
+    """Has the run been sent for approval since it was last generated?"""
+    actions = [a for (a,) in db.execute(
+        select(models.AuditLog.action).where(
+            models.AuditLog.doctype == "payroll_run", models.AuditLog.document_id == run.id,
+            models.AuditLog.action.in_(("generate", "submit", "send_back")))
+        .order_by(models.AuditLog.created_at, models.AuditLog.id)).all()]
+    submitted = False
+    for a in actions:
+        submitted = a == "submit"  # a (re)generate or send-back starts over
+    return submitted
+
+
 def approve_run(db: Session, run: models.PayrollRun, user: models.User) -> models.PayrollRun:
+    if (run.status == RUN_GENERATED and review_required(db, run.company_id) and not was_submitted(db, run)):
+        raise PayrollStateError("This company requires the run to be sent for approval first. Ask the preparer "
+                                "to use Send for approval.")
     if run.status in (RUN_APPROVED, RUN_LOCKED, RUN_PAID):
         raise PayrollStateError(f"This payroll run is already {run.status}.")
     if run.status != RUN_GENERATED:
@@ -143,6 +168,9 @@ def lock_run(db: Session, run: models.PayrollRun, user: models.User) -> models.P
         raise PayrollStateError(f"This payroll run is already {run.status}.")
     if run.status != RUN_APPROVED:
         raise PayrollStateError("Only an approved payroll run can be locked.")
+    if review_required(db, run.company_id) and run.generated_by == user.id:
+        raise PayrollStateError("This company needs a different person to finalise (lock) the run than the one "
+                                "who prepared it.", status_code=403)
     now = _now()
     # M-31: the EMIs recovered on this run now reduce the loans.
     recoveries = db.scalars(select(models.LoanRecovery).where(
@@ -170,7 +198,12 @@ def mark_paid(db: Session, run: models.PayrollRun, user: models.User) -> models.
         raise PayrollStateError("This payroll run is already marked paid.")
     if run.status != RUN_LOCKED:
         raise PayrollStateError("Lock the payroll run before marking it paid.")
-    db.execute(update(models.SalarySlip).where(models.SalarySlip.payroll_run_id == run.id).values(status="paid"))
+    # Only salaries that were in the bank file are paid; a held salary stays unpaid
+    # (it is paid later, once released, with its own bank file).
+    held = select(models.PayrollSalaryHold.slip_id).where(
+        models.PayrollSalaryHold.payroll_run_id == run.id, models.PayrollSalaryHold.released_at.is_(None))
+    db.execute(update(models.SalarySlip).where(
+        models.SalarySlip.payroll_run_id == run.id, models.SalarySlip.id.not_in(held)).values(status="paid"))
     run.status = RUN_PAID
     run.paid_by = user.id
     run.paid_at = _now()
@@ -196,7 +229,12 @@ class _Ctx:
         self.structure_only = structure_only
         self.company = db.get(models.Company, company_id)
         settings_row = db.get(models.CompanySettings, company_id)
-        self.pf_ceiling = float(settings_row.pf_wage_ceiling) if settings_row is not None and settings_row.pf_wage_ceiling is not None else 15000.0
+        # Statutory rules are dated data (statutory_rules.py), never constants.
+        self.rules = statutory_rules.Rules.load(db, company_id)
+        self.flags = statutory_rules.company_flags(settings_row)
+        self.pf_ceiling = self.rules.pf_ceiling(run.to_date, self.flags["pf_wage_ceiling"])
+        self.branch_state = dict(db.execute(select(models.Branch.id, models.Branch.state).where(
+            models.Branch.company_id == company_id)).all()) if self.flags["pt_enabled"] else {}
         self.auto_tds = bool(getattr(settings_row, "auto_tds_estimate_enabled", False)) if settings_row else False
         self.freelancer_tds_percent = (
             float(getattr(settings_row, "freelancer_tds_percent", None) or 0) if settings_row else 0.0
@@ -257,15 +295,26 @@ class _Ctx:
             models.Holiday.is_optional.is_not(True))).all()
         self._wd_cache: dict = {}
         self.absent: dict[uuid.UUID, set] = defaultdict(set)
-        for emp_id, d in db.execute(select(models.AttendanceRecord.employee_id, models.AttendanceRecord.attendance_date).where(
+        self.half_days: dict[uuid.UUID, set] = defaultdict(set)  # worked half a day: half a day's pay is lost
+        for emp_id, d, st in db.execute(select(models.AttendanceRecord.employee_id, models.AttendanceRecord.attendance_date,
+                                               models.AttendanceRecord.status).where(
                 models.AttendanceRecord.employee_id.in_(ids),
                 models.AttendanceRecord.attendance_date >= run.from_date,
                 models.AttendanceRecord.attendance_date <= run.to_date,
-                models.AttendanceRecord.status == "absent")):
-            self.absent[emp_id].add(d)
+                models.AttendanceRecord.status.in_(("absent", "half_day")))):
+            (self.absent if st == "absent" else self.half_days)[emp_id].add(d)
+
+        # Who has ANY attendance record in the period: pay is cut only for recorded absences, so
+        # someone with no records at all is paid in full (readiness warns about it).
+        self.has_attendance = {e for (e,) in db.execute(select(models.AttendanceRecord.employee_id).where(
+            models.AttendanceRecord.employee_id.in_(ids),
+            models.AttendanceRecord.attendance_date >= run.from_date,
+            models.AttendanceRecord.attendance_date <= run.to_date).distinct())}
 
         self.components = {c.id: c for c in db.scalars(select(models.SalaryComponent).where(
             models.SalaryComponent.company_id == company_id))}
+        # Readiness / arrears look-backs skip the full load; they still need these to exist.
+        self.lop_leaves: dict = defaultdict(list)
         if structure_only:
             return
         self._load_full()
@@ -304,7 +353,6 @@ class _Ctx:
                 .group_by(models.SalarySlip.employee_id, models.SalarySlipLine.component_id)):
             self.ytd[emp_id][comp_id] += float(total or 0)
 
-        self.lop_leaves: dict = defaultdict(list)
         if self.lop_enabled:
             # Unpaid leave: the LOP type (any case, by code or name) and any
             # leave type marked not paid.
@@ -441,7 +489,8 @@ class _Ctx:
             posted[(src, emp_id)] = float(total or 0)
         frozen_by_id = {s.id: s for s in frozen}
         for src_id, emp_ids in pairs.items():
-            emp_ids = {e for e in emp_ids if (src_id, e) in has_slip}
+            # Someone with no payslip in that locked run (a new joiner whose salary was set up
+            # after payroll closed) is owed that month too: it is paid here as arrears.
             if not emp_ids:
                 continue
             sub = _Ctx(db, self.company_id, frozen_by_id[src_id], employee_ids=emp_ids, structure_only=True)
@@ -471,7 +520,7 @@ class _Ctx:
         for c in self.components.values():
             if (c.code or "").upper() == code.upper():
                 return c
-        c = crud.create_salary_component(self.db, self.company_id, name, code, component_type, "flat", is_taxable)
+        c = crud.create_salary_component(self.db, self.company_id, name, code, component_type, "flat", is_taxable, system=True)
         self.components[c.id] = c
         return c
 
@@ -527,7 +576,10 @@ def _structure_part(ctx: _Ctx, emp: models.Employee) -> dict | None:
     contract = crud.is_contract_employee(emp)
     wd = ctx.working_dates(emp.branch_id)
     period_wd = len(wd)
-    absent = ctx.absent.get(emp.id, set())
+    # Only working days can lose pay: an absence marked on a weekly off or a holiday costs nothing.
+    wd_set = set(wd)
+    absent = {d for d in ctx.absent.get(emp.id, set()) if d in wd_set}
+    half_days = {d for d in ctx.half_days.get(emp.id, set()) if d in wd_set and d not in absent}
     period_days = (run.to_date - run.from_date).days + 1
 
     agg: dict = {}  # component_id -> {component, line, amount}
@@ -542,9 +594,12 @@ def _structure_part(ctx: _Ctx, emp: models.Employee) -> dict | None:
         overrides = ctx.overrides.get(a.id, {})
         resolved = crud._resolve_structure_lines_monthly(ctx.lines[a.structure_id], float(a.annual_ctc), overrides, ctx.pf_ceiling)
         seg_wd = sum(1 for d in wd if s <= d <= e)
-        seg_lop = sum(1 for d in absent if s <= d <= e)
+        seg_lop = sum(1 for d in absent if s <= d <= e) + 0.5 * sum(1 for d in half_days if s <= d <= e)
         if period_wd:
-            frac = max(0, seg_wd - seg_lop) / period_wd
+            # Days worked out of the month's working days; each Loss of Pay day then costs one
+            # 1/divisor of the month (calendar days / 30 / working days -- Statutory settings).
+            div = statutory_rules.lop_divisor(ctx.flags["lop_day_basis"], period_wd, period_days)
+            frac = max(0.0, seg_wd / period_wd - seg_lop / div)
         else:
             frac = ((e - s).days + 1) / period_days
         payable += max(0, seg_wd - seg_lop)
@@ -579,13 +634,24 @@ def _structure_part(ctx: _Ctx, emp: models.Employee) -> dict | None:
     gross_struct = sum(v["amount"] for v in agg.values()
                        if v["component"].component_type == "earning" and v["component"].calc_type != "var_annual")
     full_gross = sum(float(r["amount"] or 0) for r in full_month if r["component"].component_type == "earning")
+    run_from, run_to = ctx.run.from_date, ctx.run.to_date
+    # Approved unpaid leave (Loss of Pay setting on) is taken as a separate deduction, but PF and
+    # ESI are worked out on the wages actually earned, so those days come off their base too.
+    lop_leave = _lop_leave_days(ctx, emp) if (ctx.lop_enabled and not contract and period_wd) else 0.0
+    lop_div = statutory_rules.lop_divisor(ctx.flags["lop_day_basis"], period_wd, period_days)
+    # One day is priced on the FULL month's pay, never on a figure already cut by absences.
+    pf_basic = max(0.0, total_basic - basic_full / lop_div * lop_leave) if lop_leave else total_basic
+    esi_base = max(0.0, gross_struct - full_gross / lop_div * lop_leave) if lop_leave else gross_struct
     for comp_id, (comp, line) in statutory_lines.items():
         if comp.calc_type == "stat_pf":
-            amount = min(total_basic, ctx.pf_ceiling) * crud._STATUTORY_PF_RATE
+            if not ctx.flags["pf_enabled"]:
+                continue  # the company does not run PF
+            amount = ctx.rules.pf_employee(pf_basic, run_from, run_to, ctx.flags["pf_wage_ceiling"],
+                                           ctx.flags["pf_on_actual_basic"])
         else:
-            amount = gross_struct * ESI_EMPLOYEE_RATE if 0 < full_gross <= ESI_WAGE_CEILING else 0.0
-            if amount > 0:
-                amount = float(int(-(-amount // 1)))  # ESI is rounded up to the rupee
+            if not ctx.flags["esi_enabled"]:
+                continue  # the company does not run ESI
+            amount = ctx.rules.esi_employee(esi_base, full_gross, run_to)
         agg[comp_id] = {"component": comp, "line": line, "amount": amount}
 
     lines = []
@@ -601,6 +667,7 @@ def _structure_part(ctx: _Ctx, emp: models.Employee) -> dict | None:
     return {
         "lines": lines,
         "structure_gross": round(gross_struct, 2),
+        "esi_base": round(esi_base, 2),
         "working_days": float(period_wd),
         "lop_days": float(lop_total),
         "payable_days": float(payable),
@@ -610,6 +677,50 @@ def _structure_part(ctx: _Ctx, emp: models.Employee) -> dict | None:
         "full_month": full_month,
         "full_taxable": full_taxable,
     }
+
+
+def slip_paid_days(slip, run, basis: str | None) -> float:
+    """Paid days to print on a payslip. With the calendar (or 30-day) basis it is the whole month: every
+    day of the month counts, weekends and holidays included because they are paid, less the Loss of Pay
+    days. With the working-day basis it stays working days less Loss of Pay days."""
+    wd = float(getattr(slip, "working_days", 0) or 0)
+    payable = float(getattr(slip, "payable_days", 0) or 0)
+    lop_att = float(getattr(slip, "lop_days", 0) or 0)
+    leave = slip_lop_leave_days(slip)
+    if basis not in ("calendar", "fixed30") or wd <= 0 or run is None:
+        return max(0.0, payable - leave)
+    month = 30.0 if basis == "fixed30" else float((run.to_date - run.from_date).days + 1)
+    employed_share = (payable + lop_att) / wd  # 1.0 unless they joined / left in the month
+    return round(max(0.0, month * employed_share - lop_att - leave), 1)
+
+
+def slip_lop_leave_days(slip) -> float:
+    """Days of approved unpaid leave deducted on this slip (kept in its flags)."""
+    for token in (getattr(slip, "flags", None) or "").split(","):
+        if token.startswith(FLAG_LOP_LEAVE + ":"):
+            try:
+                return float(token.split(":", 1)[1])
+            except ValueError:
+                return 0.0
+    return 0.0
+
+
+def _lop_leave_days(ctx: _Ctx, emp) -> float:
+    """Working days of this period covered by approved unpaid leave. A day that attendance already
+    records as absent has already cost its pay (the month is prorated for it), so it is never
+    deducted a second time here."""
+    reqs = ctx.lop_leaves.get(emp.id, [])
+    if not reqs:
+        return 0.0
+    wd = set(ctx.working_dates(emp.branch_id))
+    absent = ctx.absent.get(emp.id, set())
+    total = 0.0
+    for req in reqs:
+        span = (req.to_date - req.from_date).days + 1
+        days = [req.from_date + datetime.timedelta(i) for i in range(span)]
+        days = [d for d in days if ctx.run.from_date <= d <= ctx.run.to_date and d in wd and d not in absent]
+        total += (0.5 if getattr(req, "is_half_day", False) else 1.0) * len(days)
+    return total
 
 
 def _contract_part(ctx: _Ctx, emp: models.Employee) -> dict | None:
@@ -629,7 +740,14 @@ def _contract_part(ctx: _Ctx, emp: models.Employee) -> dict | None:
     else:
         fee_comp = ctx.component("CONTRACT-FEE", "Contract Fee", "earning", True)
     wd = len(ctx.working_dates(emp.branch_id))
-    return {"lines": [(fee_comp, fee)], "structure_gross": fee, "working_days": float(wd), "lop_days": 0.0,
+    lines = [(fee_comp, fee)]
+    if crud.is_freelancer(emp) and emp.freelancer_stipend_enabled and emp.freelancer_stipend_monthly:
+        # Optional fixed monthly stipend, on top of the rate-based fee; paid in full for any month the
+        # freelancer is payable in (not prorated).
+        stipend = round(float(emp.freelancer_stipend_monthly), 2)
+        lines.append((ctx.component("FL-STIPEND", "Stipend", "earning", True), stipend))
+        fee += stipend
+    return {"lines": lines, "structure_gross": fee, "working_days": float(wd), "lop_days": 0.0,
             "payable_days": float(sum(1 for d in ctx.working_dates(emp.branch_id) if start <= d <= end)),
             "basic": 0.0, "full_month": [], "full_taxable": 0.0, "contract_rate": True}
 
@@ -683,6 +801,74 @@ def _compute_tds(ctx: _Ctx, emp: models.Employee, part: dict, earnings: list, de
     return tax_engine.monthly_tds(annual, tds_paid, months_after + 1)
 
 
+SKIP_LABELS = {
+    "currency_mismatch": "Rate is in another currency",
+    "joins_after_period": "Joins after this period",
+    "left_before_period": "Left before this period",
+    "contract_ended": "Contract ended before this period",
+    "no_assignment": "No salary assigned",
+    "assignment_starts_after_period": "Salary starts after this period",
+    "assignment_not_in_force": "No salary in force for the days worked",
+    "no_ctc_or_lines": "Salary assignment has no CTC or empty structure",
+}
+
+
+def _fmt_day(d: datetime.date | None) -> str:
+    return f"{d.day} {d.strftime('%b %Y')}" if d else ""
+
+
+def is_rate_paid(emp: models.Employee) -> bool:
+    """Paid from an hourly / daily rate (freelancer / contract rate card),
+    not from a salary structure -- same test _compute uses."""
+    return bool(crud.is_rate_paid_employee(emp) and emp.contract_rate_unit in ("hourly", "daily")
+                and emp.contract_rate_amount)
+
+
+def skip_reason(ctx: _Ctx, emp: models.Employee, future_from: datetime.date | None = None) -> dict:
+    """Why _compute produced no slip for [emp] (machine-readable code + a
+    human sentence). [future_from]: the employee's earliest assignment that
+    starts after the period, if any (ctx only loads assignments in force)."""
+    def out(code: str, detail: str) -> dict:
+        return {"reason": code, "label": SKIP_LABELS[code], "detail": detail}
+
+    if is_rate_paid(emp) and emp.contract_rate_currency \
+            and emp.contract_rate_currency.upper() != ctx.payroll_currency:
+        return out("currency_mismatch", f"Rate is in {emp.contract_rate_currency.upper()}, payroll runs in "
+                                        f"{ctx.payroll_currency} -- paid outside payroll.")
+    start, end = _payable_window(ctx, emp)
+    if start > end:
+        if emp.date_of_joining and emp.date_of_joining > ctx.run.to_date:
+            return out("joins_after_period", f"Joins on {_fmt_day(emp.date_of_joining)}; not paid this month.")
+        lwd = ctx.lwd.get(emp.id)
+        if lwd is not None and lwd < ctx.run.from_date:
+            return out("left_before_period", f"Last working day was {_fmt_day(lwd)}.")
+        return out("contract_ended", f"Contract ended on {_fmt_day(end)}.")
+    if is_rate_paid(emp):  # unreachable today: a rate-paid window is never empty here
+        return out("no_assignment", "No rate or salary to pay from.")
+    assigned = ctx.assignments.get(emp.id, [])
+    if not assigned:
+        if future_from is not None:
+            return out("assignment_starts_after_period", f"Salary assignment starts {_fmt_day(future_from)}.")
+        return out("no_assignment", "No salary structure is assigned -- assign one to pay this employee.")
+    if not any(a.annual_ctc is not None and ctx.lines.get(a.structure_id) for a in assigned):
+        return out("no_ctc_or_lines", "The salary assignment has no annual CTC, or its structure has no lines.")
+    first = min(a.from_date for a in assigned)
+    return out("assignment_not_in_force", f"Salary starts {_fmt_day(first)}, after the last day worked "
+                                          f"({_fmt_day(end)}).")
+
+
+def future_assignment_starts(db: Session, run, employee_ids) -> dict:
+    """{employee_id: earliest from_date after the period} -- one query."""
+    ids = list(employee_ids)
+    if not ids:
+        return {}
+    return dict(db.execute(
+        select(models.SalaryStructureAssignment.employee_id, func.min(models.SalaryStructureAssignment.from_date))
+        .where(models.SalaryStructureAssignment.employee_id.in_(ids),
+               models.SalaryStructureAssignment.from_date > run.to_date)
+        .group_by(models.SalaryStructureAssignment.employee_id)).all())
+
+
 def _compute(ctx: _Ctx, emp: models.Employee) -> dict | None:
     contract_rate = (crud.is_rate_paid_employee(emp) and emp.contract_rate_unit in ("hourly", "daily")
                      and emp.contract_rate_amount)
@@ -717,7 +903,39 @@ def _compute(ctx: _Ctx, emp: models.Employee) -> dict | None:
         earnings.append((ctx.component(OT_PAY_CODE, "Overtime Pay", "earning", True), ot_amount))
     else:
         overtime_items = []
-    gross = sum(a for _c, a in earnings)
+    # Each line is stored rounded to the paisa, so the gross is the sum of the
+    # rounded lines: a payslip must always add up to its own total.
+    gross = round(sum(round(a, 2) for _c, a in earnings), 2)
+
+    # The employer's share of PF and ESI is paid on top of the pay and is never
+    # taken from the employee. It is added whenever the employee's own PF / ESI
+    # applies, unless the structure already carries an employer line of its own.
+    # It is what makes the PF / ESI deposit and the cost to company complete.
+    if not contract_rate:
+        have = {(c.code or "").upper() for c, _a in benefits}
+        for comp, amount in deductions:
+            if round(amount, 2) <= 0:
+                continue
+            if comp.calc_type == "stat_pf" and EMPLOYER_PF_CODE not in have:
+                benefits.append((ctx.component(EMPLOYER_PF_CODE, "Provident Fund (Employer)", "benefit", False),
+                                 round(amount, 2)))
+            elif comp.calc_type == "stat_esi" and EMPLOYER_ESI_CODE not in have:
+                employer_esi = ctx.rules.esi_employer(part.get("esi_base", part["structure_gross"]), part["structure_gross"], ctx.run.to_date)
+                benefits.append((ctx.component(EMPLOYER_ESI_CODE, "ESI (Employer)", "benefit", False), employer_esi))
+
+    # Professional Tax by state: only when the company turned it on. A PT line
+    # the structure already carries with an amount is the admin's own figure.
+    if ctx.flags["pt_enabled"] and not contract_rate:
+        is_pt = lambda c: (c.code or "").upper() == PT_CODE or "professional tax" in (c.name or "").lower()  # noqa: E731
+        if not any(is_pt(c) and round(a, 2) > 0 for c, a in deductions):
+            state = ctx.branch_state.get(emp.branch_id) or ctx.flags["pt_state"]
+            slabs = ctx.rules.pt_slabs(state, ctx.run.to_date)
+            pt_base = max(0.0, gross - max(0.0, arrears))  # back-pay of earlier months does not raise this month's slab
+            pt = statutory_rules.professional_tax(state, pt_base, ctx.run.to_date.month, getattr(emp, "gender", None), slabs)
+            if pt > 0:
+                zero_pt = next((c for c, _a in deductions if is_pt(c)), None)
+                deductions = [(c, a) for c, a in deductions if not is_pt(c)]
+                deductions.append((zero_pt or ctx.component(PT_CODE, "Professional Tax", "deduction", False), float(pt)))
 
     # TDS: an explicit non-zero tax line is the admin's fixed figure;
     # otherwise (when auto-TDS is on) the statutory amount, put on the
@@ -738,14 +956,14 @@ def _compute(ctx: _Ctx, emp: models.Employee) -> dict | None:
             deductions.append((ctx.component(FREELANCER_TDS_CODE, "TDS on Professional Fees", "tax", True), fee_tds))
 
     other: list = []  # (component, amount, kind) -- applied after statutory
+    lop_leave_days = 0.0
     if ctx.lop_enabled and part["working_days"] > 0 and not contract_rate:
-        lop_days = 0.0
-        for req in ctx.lop_leaves.get(emp.id, []):
-            span = (req.to_date - req.from_date).days + 1
-            o_start, o_end = max(req.from_date, ctx.run.from_date), min(req.to_date, ctx.run.to_date)
-            overlap = (o_end - o_start).days + 1
-            lop_days += float(req.days) if overlap >= span else float(req.days) * overlap / span
-        amount = round(part["structure_gross"] / part["working_days"] * lop_days, 2)
+        lop_days = lop_leave_days = _lop_leave_days(ctx, emp)
+        div = statutory_rules.lop_divisor(ctx.flags["lop_day_basis"], part["working_days"],
+                                          (ctx.run.to_date - ctx.run.from_date).days + 1)
+        full_monthly = sum(float(r["amount"] or 0) for r in part["full_month"]
+                           if r["component"].component_type == "earning" and r["component"].calc_type != "var_annual")
+        amount = round(full_monthly / div * lop_days, 2)
         if amount > 0:
             other.append((ctx.component("LOP-DED", "Loss of Pay (LOP)", "deduction", False), amount, "other"))
     recoveries = ctx.asset_recoveries.get(emp.id, [])
@@ -793,12 +1011,14 @@ def _compute(ctx: _Ctx, emp: models.Employee) -> dict | None:
         loan_total += taken
     if loan_plan:
         final_deductions.append((loan_component, round(loan_total, 2)))
-    total_deductions = round(sum(a for _c, a in final_deductions), 2)
+    total_deductions = round(sum(round(a, 2) for _c, a in final_deductions), 2)
     flags = []
     if shortfall_stat > 0.005 or shortfall_carry > 0.005 or loan_short > 0.005:
         flags.append(FLAG_CAPPED)
     if shortfall_stat > 0.005:
         flags.append(f"{FLAG_STATUTORY_SHORT}:{shortfall_stat:.2f}")
+    if lop_leave_days > 0:
+        flags.append(f"{FLAG_LOP_LEAVE}:{lop_leave_days:g}")
 
     inclusions = ctx.reimbursements.get(emp.id, [])
     return {
@@ -823,9 +1043,12 @@ def _compute(ctx: _Ctx, emp: models.Employee) -> dict | None:
 
 def generate_run(db: Session, company_id: uuid.UUID, run: models.PayrollRun,
                  actor_id: uuid.UUID | None = None,
-                 employee_ids: "set[uuid.UUID] | None" = None) -> list[models.SalarySlip]:
+                 employee_ids: "set[uuid.UUID] | None" = None,
+                 skipped: "list[dict] | None" = None) -> list[models.SalarySlip]:
     """Computes the run's slips in place (or just [employee_ids]'). Raises
-    PayrollStateError for a locked / paid run."""
+    PayrollStateError for a locked / paid run. [skipped], when given, is
+    filled with one {employee_id, employee_name, employee_code, reason,
+    label, detail} per employee in scope who got no slip (skip_reason)."""
     if is_frozen(db, run):
         raise PayrollStateError("This payroll run is locked or paid and can no longer be regenerated. "
                                 "Later corrections are paid as arrears in the next run.")
@@ -868,10 +1091,20 @@ def generate_run(db: Session, company_id: uuid.UUID, run: models.PayrollRun,
 
     ctx = _Ctx(db, company_id, run, employee_ids=employee_ids)
     results = []
+    dropped = []
     for emp in ctx.employees:
         res = _compute(ctx, emp)
         if res is not None:
             results.append((emp, res))
+        else:
+            dropped.append(emp)
+    if skipped is not None and dropped:
+        future = future_assignment_starts(db, run, [e.id for e in dropped])
+        for emp in dropped:
+            skipped.append({"employee_id": emp.id,
+                            "employee_name": f"{emp.first_name} {emp.last_name or ''}".strip(),
+                            "employee_code": emp.employee_code,
+                            **skip_reason(ctx, emp, future.get(emp.id))})
     computed_ids = {emp.id for emp, _r in results}
     stale = [s.id for emp_id, s in existing.items() if emp_id not in computed_ids]
     if stale:
@@ -923,15 +1156,21 @@ def generate_run(db: Session, company_id: uuid.UUID, run: models.PayrollRun,
     return [s for s, _r in slips]
 
 
-def record_generated(db: Session, run: models.PayrollRun, user_id: uuid.UUID | None, slip_count: int) -> None:
+def record_generated(db: Session, run: models.PayrollRun, user_id: uuid.UUID | None, slip_count: int,
+                     skipped_count: int | None = None) -> None:
     before = run.status
+    if before == RUN_APPROVED:
+        # Regenerating voids the approval: say so in the run's activity.
+        _audit(db, run, user_id, "approval_reset", RUN_APPROVED, RUN_GENERATED,
+               {"reason": "run regenerated", "approved_by": run.approved_by})
     run.status = RUN_GENERATED
     run.generated_by = user_id
     run.generated_at = _now()
     run.approved_by = None
     run.approved_at = None
     _audit(db, run, user_id, "generate", before, RUN_GENERATED,
-           {"slips_generated": slip_count, "flagged_slips": run.flagged_slips or 0})
+           {"slips_generated": slip_count, "flagged_slips": run.flagged_slips or 0,
+            **({"skipped": skipped_count} if skipped_count is not None else {})})
 
 
 def resync_employee(db: Session, company_id: uuid.UUID, run: models.PayrollRun, employee_id: uuid.UUID,

@@ -382,8 +382,251 @@ class CalculationTests(PayrollQABase):
         self._generate(mar)
         self.assertLessEqual(counts[2] - counts[1], 2, counts)
 
+    # ── attendance drives pay ──
+    def _attend(self, emp, day, status):
+        self.db.add(models.AttendanceRecord(id=uuid.uuid4(), company_id=self.cid, employee_id=emp.id,
+                                            attendance_date=day, status=status))
+
+    def test_attendance_absence_loses_a_days_pay_but_not_on_a_weekly_off(self):
+        emp = self.emps[0]
+        self._assign(emp)
+        base = self._run(1)
+        self._generate(base)
+        full = self._slip(base, emp)
+        wd = float(full.working_days)
+        self.assertEqual(float(full.payable_days), wd)
+        self._attend(emp, D(2031, 1, 6), "absent")   # a Monday: costs a day
+        self._attend(emp, D(2031, 1, 4), "absent")   # a Saturday (weekly off): costs nothing
+        self.db.flush()
+        self._generate(base)
+        slip = self._slip(base, emp)
+        self.assertEqual(float(slip.payable_days), wd - 1)
+        self.assertAlmostEqual(float(slip.gross_pay), 50_000 * (1 - 1 / 31), delta=1)  # calendar basis: 1/31 a day
+
+    def test_attendance_half_day_loses_half_a_days_pay(self):
+        emp = self.emps[0]
+        self._assign(emp)
+        run = self._run(1)
+        self._attend(emp, D(2031, 1, 7), "half_day")
+        self.db.flush()
+        self._generate(run)
+        slip = self._slip(run, emp)
+        wd = float(slip.working_days)
+        self.assertEqual(float(slip.payable_days), wd - 0.5)
+        self.assertAlmostEqual(float(slip.gross_pay), 50_000 * (1 - 0.5 / 31), delta=1)
+
+    def test_approved_leave_with_attendance_on_leave_is_paid(self):
+        emp = self.emps[0]
+        self._assign(emp)
+        run = self._run(1)
+        self._attend(emp, D(2031, 1, 8), "on_leave")
+        self.db.flush()
+        self._generate(run)
+        slip = self._slip(run, emp)
+        self.assertEqual(float(slip.payable_days), float(slip.working_days))
+
+    def test_approved_unpaid_leave_deducts_only_when_the_lop_setting_is_on(self):
+        emp = self.emps[0]
+        self._assign(emp)
+        lt = models.LeaveType(id=uuid.uuid4(), company_id=self.cid, name=f"QA unpaid {uuid.uuid4().hex[:4]}",
+                              code=f"U{uuid.uuid4().hex[:4].upper()}", is_paid=False)
+        self.db.add(lt)
+        self.db.flush()
+        self.db.add(models.LeaveRequest(id=uuid.uuid4(), company_id=self.cid, employee_id=emp.id, leave_type_id=lt.id,
+                                        from_date=D(2031, 1, 13), to_date=D(2031, 1, 14), days=2, status="approved"))
+        self.db.flush()
+        run = self._run(1)
+        crud.upsert_company_settings(self.db, self.cid, {"lop_deduction_enabled": False})
+        self._generate(run)
+        self.assertNotIn("LOP-DED", self._lines(self._slip(run, emp)))
+        crud.upsert_company_settings(self.db, self.cid, {"lop_deduction_enabled": True})
+        self._generate(run)
+        slip = self._slip(run, emp)
+        wd = float(slip.working_days)
+        self.assertAlmostEqual(self._lines(slip)["LOP-DED"], 50_000 / 31 * 2, delta=1)  # calendar days (default)
+
+    def test_loss_of_pay_reduces_pf_whether_absent_or_approved_unpaid_leave(self):
+        emp = self.emps[0]
+        self._assign(emp, 240_000)  # Basic 10,000 a month: under the PF ceiling, so PF follows Basic
+        run = self._run(1)
+        self._generate(run)
+        slip = self._slip(run, emp)
+        wd = float(slip.working_days)
+        self.assertAlmostEqual(self._lines(slip)["QAPF"], 1200.0, places=2)
+        expected = 1200.0 * (1 - 2 / 31)  # calendar-day basis
+        # two recorded absences
+        for day in (D(2031, 1, 6), D(2031, 1, 7)):
+            self._attend(emp, day, "absent")
+        self.db.flush()
+        self._generate(run)
+        self.assertAlmostEqual(self._lines(self._slip(run, emp))["QAPF"], expected, delta=0.02)
+        self.db.query(models.AttendanceRecord).filter(models.AttendanceRecord.employee_id == emp.id).delete()
+        # two days of approved unpaid leave, Loss of Pay deduction on
+        lt = models.LeaveType(id=uuid.uuid4(), company_id=self.cid, name=f"QA unpaid {uuid.uuid4().hex[:4]}",
+                              code=f"U{uuid.uuid4().hex[:4].upper()}", is_paid=False)
+        self.db.add(lt)
+        self.db.flush()
+        self.db.add(models.LeaveRequest(id=uuid.uuid4(), company_id=self.cid, employee_id=emp.id, leave_type_id=lt.id,
+                                        from_date=D(2031, 1, 13), to_date=D(2031, 1, 14), days=2, status="approved"))
+        crud.upsert_company_settings(self.db, self.cid, {"lop_deduction_enabled": True})
+        self.db.flush()
+        self._generate(run)
+        slip = self._slip(run, emp)
+        lines = self._lines(slip)
+        self.assertAlmostEqual(lines["QAPF"], expected, delta=0.02)
+        self.assertIn("LOP-DED", lines)
+        # the payslip itself must say so: 2 loss-of-pay days, paid days reduced to match
+        self.assertEqual(payroll_period.slip_lop_leave_days(slip), 2.0)
+        self.assertEqual(float(slip.payable_days) - payroll_period.slip_lop_leave_days(slip), float(slip.working_days) - 2)
+
+    def test_loss_of_pay_day_basis_is_configurable(self):
+        """One LOP day costs monthly pay / days in the month (default), / 30, or / working days."""
+        emp = self.emps[0]
+        self._assign(emp)
+        lt = models.LeaveType(id=uuid.uuid4(), company_id=self.cid, name=f"QA unpaid {uuid.uuid4().hex[:4]}",
+                              code=f"U{uuid.uuid4().hex[:4].upper()}", is_paid=False)
+        self.db.add(lt)
+        self.db.flush()
+        self.db.add(models.LeaveRequest(id=uuid.uuid4(), company_id=self.cid, employee_id=emp.id, leave_type_id=lt.id,
+                                        from_date=D(2031, 1, 13), to_date=D(2031, 1, 15), days=3, status="approved"))
+        self.db.flush()
+        run = self._run(1)
+        wd = None
+        for basis, divisor in (("calendar", 31.0), ("fixed30", 30.0), ("working", None)):
+            crud.upsert_company_settings(self.db, self.cid, {"lop_deduction_enabled": True, "lop_day_basis": basis})
+            self._generate(run)
+            slip = self._slip(run, emp)
+            wd = float(slip.working_days)
+            self.assertAlmostEqual(self._lines(slip)["LOP-DED"], 50_000 / (divisor or wd) * 3, delta=0.02, msg=basis)
+
+    def test_a_day_both_absent_in_attendance_and_on_approved_unpaid_leave_is_deducted_once(self):
+        emp = self.emps[0]
+        self._assign(emp)
+        lt = models.LeaveType(id=uuid.uuid4(), company_id=self.cid, name=f"QA unpaid {uuid.uuid4().hex[:4]}",
+                              code=f"U{uuid.uuid4().hex[:4].upper()}", is_paid=False)
+        self.db.add(lt)
+        self.db.flush()
+        for day in (D(2031, 1, 13), D(2031, 1, 14)):  # attendance already marks both days absent
+            self._attend(emp, day, "absent")
+        self.db.add(models.LeaveRequest(id=uuid.uuid4(), company_id=self.cid, employee_id=emp.id, leave_type_id=lt.id,
+                                        from_date=D(2031, 1, 13), to_date=D(2031, 1, 15), days=3, status="approved"))
+        crud.upsert_company_settings(self.db, self.cid, {"lop_deduction_enabled": True})
+        self.db.flush()
+        run = self._run(1)
+        self._generate(run)
+        slip = self._slip(run, emp)
+        lines = self._lines(slip)
+        # 13th and 14th were cut through attendance (1/31 each); only the 15th is left for the leave line
+        self.assertAlmostEqual(float(slip.gross_pay), 50_000 * (1 - 2 / 31), delta=1)
+        self.assertAlmostEqual(lines["LOP-DED"], 50_000 / 31 * 1, delta=1)
+
 
 class ValidationAndAccessTests(PayrollQABase):
+    def test_list_filters_totals_and_cursor_paging(self):
+        """Performance & Scalability Guide s1/s2: payslips / loans are
+        filtered and keyset-paged on the server; drill-down totals come
+        from SQL over every matching row."""
+        from fastapi import HTTPException, Response
+
+        from app.routers import payroll as payroll_api
+
+        emps = self.emps[:3]
+        for e in emps:
+            self._assign(e)
+        jan, feb = self._run(1), self._run(2)
+        self._generate(jan)
+        self._generate(feb)
+        ids = ",".join(str(e.id) for e in emps)
+
+        def slips(cursor=None, period=None, limit=1):
+            resp = Response()
+            rows = payroll_api.list_payslips(
+                limit=limit, offset=0, db=self.db, current_user=self.owner, scope="org",
+                employee_ids=ids, period=period, cursor=cursor, response=resp)
+            return rows, resp.headers.get("x-next-cursor")
+
+        seen, cursor = [], None
+        for _ in range(20):
+            rows, cursor = slips(cursor)
+            seen += [(r["month"], r["id"]) for r in rows]
+            if cursor is None:
+                break
+        self.assertEqual(len(seen), len(set(seen)))  # no repeats
+        # (These employees may also have seeded payslips from earlier runs.)
+        months = [m for m, _ in seen if m.endswith("2031")]
+        # Nothing skipped, newest period first.
+        self.assertEqual(months, ["February 2031"] * 3 + ["January 2031"] * 3)
+        self.assertEqual(seen[:6], [s for s in seen if s[0].endswith("2031")])
+
+        jan_rows, _ = slips(period="2031-01", limit=500)
+        self.assertEqual({r["month"] for r in jan_rows}, {"January 2031"})
+        totals = payroll_api.payslip_totals(db=self.db, current_user=self.owner, scope="org",
+                                            employee_ids=ids, period="2031-01")
+        self.assertEqual(totals["count"], len(jan_rows))
+        self.assertEqual(totals["net"], sum(r["net"] for r in jan_rows))
+        # .5 amounts: the totals must round each row exactly like the rows
+        # themselves (Python round = half to even), not Postgres' half-up.
+        halves = [100.5, 101.5, 2.5]
+        for slip, g in zip([self._slip(jan, e) for e in emps], halves):
+            slip.gross_pay = g
+            slip.net_pay = g + 1  # 101.5, 102.5, 3.5
+        self.db.flush()
+        jan_rows, _ = slips(period="2031-01", limit=500)
+        totals = payroll_api.payslip_totals(db=self.db, current_user=self.owner, scope="org",
+                                            employee_ids=ids, period="2031-01")
+        self.assertEqual(totals["gross"], sum(r["gross"] for r in jan_rows))
+        self.assertEqual(totals["net"], sum(r["net"] for r in jan_rows))
+        self.assertEqual(totals["gross"], 100 + 102 + 2)   # half-even, not half-up 101 + 102 + 3
+        self.assertEqual(totals["net"], 102 + 102 + 4)     # not 102 + 103 + 4
+
+        # Deep-linked claim by id: found for the owner, same visibility rules.
+        claim = crud.create_reimbursement(self.db, self.cid, emps[0].id, "Travel", 123, D(2031, 1, 5))
+        if claim is not None:
+            self.db.flush()
+            got = payroll_api.list_reimbursements(
+                limit=1, offset=0, db=self.db, current_user=self.owner, scope="org",
+                employee_id=None, open_only=False, history=False, cursor=None, response=None, id=claim.id)
+            self.assertEqual([c.id for c in got], [claim.id])
+            other_emp = next((u for u in self.users.values()
+                              if u.employee_id and u.employee_id != emps[0].id
+                              and u.company_id == self.cid), None)
+            if other_emp is not None:
+                hidden = payroll_api.list_reimbursements(
+                    limit=1, offset=0, db=self.db, current_user=other_emp, scope="self",
+                    employee_id=None, open_only=False, history=False, cursor=None, response=None,
+                    id=claim.id)
+                visible = crud.get_visible_employee_ids_for_requests(self.db, other_emp, "expense_claim")
+                if visible is not None and emps[0].id not in set(visible):
+                    self.assertEqual(hidden, [])
+        # Self-scope never widens to someone else's payslips.
+        other = self.payroll_user if self.payroll_user.employee_id not in {e.id for e in emps} else None
+        if other is not None:
+            rows = payroll_api.list_payslips(
+                limit=500, offset=0, db=self.db, current_user=other, scope="self",
+                employee_ids=ids, period=None, cursor=None, response=Response())
+            self.assertEqual(rows, [])
+        with self.assertRaises(HTTPException) as ctx:
+            slips("not-a-cursor")
+        self.assertEqual(ctx.exception.status_code, 400)
+
+        made = {crud.create_loan(self.db, e.id, "Personal", 1000, 100, 1000, company_id=self.cid).id
+                for e in emps}
+        self.db.flush()
+        loan_ids, cursor = [], None
+        for _ in range(1000):
+            resp = Response()
+            rows = payroll_api.list_loans(limit=50, offset=0, db=self.db, current_user=self.owner,
+                                          scope="org", employee_id=None, cursor=cursor, response=resp)
+            loan_ids += [r.id for r in rows]
+            cursor = resp.headers.get("x-next-cursor")
+            if cursor is None:
+                break
+        self.assertEqual(len(loan_ids), len(set(loan_ids)))
+        self.assertTrue(made <= set(loan_ids))
+        one = payroll_api.list_loans(limit=500, offset=0, db=self.db, current_user=self.owner,
+                                     scope="org", employee_id=emps[0].id, cursor=None, response=None)
+        self.assertTrue(one and all(r.employee_id == emps[0].id for r in one))
+
     def test_m28_tax_declaration_bounds(self):
         self.as_("owner")
         base = {"employee_id": str(self.emps[0].id), "fiscal_year": "2031-32", "tax_regime": "old"}

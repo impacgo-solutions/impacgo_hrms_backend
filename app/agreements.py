@@ -73,7 +73,121 @@ _LAW = ("Governing Law",
         "This document is governed by the laws of the place of the Company's registered office, whose courts have "
         "exclusive jurisdiction.")
 
+
+# -- the single Freelancer Services Agreement -----------------------------------
+# One agreement is accepted at first login (no separate NDA step). It follows
+# the company's reference "Freelancer Services Agreement"; the NDA
+# obligations live in its Confidentiality clause. Every company has its own copy
+# (editable in Documents > Templates); only IMPACGO's copy carries IMPACGO's
+# wording, letterhead details and signatory.
+
+IMPACGO_CIN = "U72900AP2020PTC114393"
+SERVICES_KEY = "freelancer_services"
+SERVICES_KEY_IMPACGO = "freelancer_services_impacgo"
+
+
+def is_impacgo(company: models.Company | None) -> bool:
+    """True only for the IMPACGO company itself (by CIN, else by its registered name)."""
+    if company is None:
+        return False
+    cin = (getattr(company, "cin", None) or "").replace(" ", "").upper()
+    if cin == IMPACGO_CIN:
+        return True
+    names = " ".join(str(getattr(company, a, "") or "") for a in ("legal_name", "name")).lower()
+    return "impacgo solutions" in names
+
+
+def _ul(items: list[str]) -> str:
+    return "<ul>" + "".join(f"<li>{i}</li>" for i in items) + "</ul>"
+
+
+def services_agreement_html(impacgo: bool) -> str:
+    """The Freelancer Services Agreement as HTML ({{ placeholders }} for the parties' details)."""
+    if impacgo:
+        scope = ("<p>The Contractor agrees to provide professional services including but not limited to:</p>"
+                 + _ul(["ERP consulting (e.g., Microsoft Dynamics 365 Finance &amp; Operations)",
+                        "Configuration, development, customization, testing and documentation",
+                        "Implementation support and related consulting services."]))
+        law = ("This Agreement shall be governed by the laws of India and subject to jurisdiction of courts in "
+               "Visakhapatnam.")
+        extra_head = ('<div class="lh-line">No 9-29-19, Gupta Villa, Third Floor, Balaji Nagar, Visakhapatnam-530003, '
+                      "Andhra Pradesh, India</div>"
+                      '<div class="lh-line">Contact No.: 9866323418 &nbsp; Email Id: srikar@impacgo.com &nbsp; '
+                      "Website: www.impacgo.com</div>")
+        head = ('<header class="lh"><div class="lh-logo"><img src="{{company_logo}}" alt="" /></div>'
+                '<div class="lh-co"><div class="lh-name">IMPACGO SOLUTIONS PRIVATE LIMITED</div>'
+                f'<div class="lh-line">CIN: {IMPACGO_CIN}</div>{extra_head}</div></header><div class="lh-rule"></div>')
+        signer = ('<div class="muted">Name: Venkata Srikar Tantravahi</div>'
+                  '<div class="muted">Designation: Founder &amp; CEO</div>')
+    else:
+        scope = ("<p>The Contractor agrees to provide professional services as {{designation}}, as requested by the "
+                 "Company, including related consulting, implementation, configuration, documentation and support "
+                 "services.</p>")
+        law = ("This Agreement shall be governed by the laws of India and subject to the jurisdiction of the courts "
+               "at the place of the Company's registered office.")
+        head = template_designs.letterhead("{{company_cin}}", "{{company_address}}")
+        signer = '<div class="muted">Authorised signatory</div>'
+    clauses = [
+        ("Scope of Services", scope),
+        ("Engagement Model", "<p>The Contractor is engaged on a Time &amp; Material basis.</p>"
+                             "<p>Timesheets must be submitted weekly or monthly and are subject to approval by the "
+                             "Company.</p>"),
+        ("Payment Terms", _ul(["Contractor will submit invoices based on approved timesheets.",
+                               "Payment will be made within 15 days of invoice receipt.",
+                               "TDS will be deducted as per applicable Indian tax laws.",
+                               "If GST registered, Contractor may charge GST in the invoice."])),
+        ("Confidentiality", "<p>The Contractor agrees not to disclose any confidential information related to the "
+                            "Company, its clients, systems, data, or processes.</p>"),
+        ("Intellectual Property", "<p>All work products including code, documentation, configurations, and "
+                                  "deliverables created during the engagement shall be the exclusive property of "
+                                  "the Company or its client.</p>"),
+        ("Conflict of Interest", "<p>The Contractor confirms that performing services under this Agreement does not "
+                                 "violate any employment agreement or confidentiality obligation with any current "
+                                 "or former employer.</p>"),
+        ("Non-Solicitation", "<p>During the term of this Agreement and for 12 months after termination, the "
+                             "Contractor shall not directly solicit or contract with clients introduced by the "
+                             "Company without written consent.</p>"),
+        ("Termination", "<p>Either party may terminate this Agreement with 15 days written notice.</p>"),
+        ("Governing Law", f"<p>{law}</p>"),
+    ]
+    body = "".join(f"<h2>{i}. {h}</h2>{p}" for i, (h, p) in enumerate(clauses, start=1))
+    return (
+        '<div class="doc {{logo_state}}">' + head +
+        '<h1 class="doc-title">FREELANCER SERVICES AGREEMENT</h1>'
+        '<div class="doc-body">'
+        "<p>This Freelancer Services Agreement (&ldquo;Agreement&rdquo;) is made on "
+        "<strong>{{effective_date_long}}</strong>, between:</p>"
+        '<table class="parties"><tr>'
+        '<td><div class="role">The Company</div><strong>{{company_legal_name}}</strong>'
+        '<div class="muted">having its registered office at {{company_address}} (hereinafter referred to as the '
+        "&ldquo;Company&rdquo;)</div></td>"
+        '<td><div class="role">The Contractor / Freelancer</div><strong>{{employee_name}}</strong>'
+        '<div class="muted">residing at {{employee_address}} (hereinafter referred to as the &ldquo;Contractor&rdquo; '
+        "/ &ldquo;Freelancer&rdquo;)</div>"
+        '<div class="muted">Employee ID: {{employee_id}}</div></td>'
+        "</tr></table>"
+        f"{body}"
+        "</div>"
+        '<div class="doc-accept"><h2>Signatures</h2><div class="row">'
+        '<div><strong>For the Company ({{company_name}})</strong><br />' + signer + "</div>"
+        '<div><strong>Contractor</strong><br /><span>Name: {{employee_name}}</span><br />'
+        '<span class="muted">Accepted electronically on {{effective_date_long}}</span></div></div></div>'
+        "</div>"
+    )
+
+
 BUILTIN_TEMPLATES: list[dict] = [
+    # -- the single Freelancer Services Agreement (what a Freelancer accepts at first login) --
+    {
+        "key": SERVICES_KEY, "doc_type": "agreement", "name": "Freelancer Services Agreement",
+        "description": "The one agreement a Freelancer accepts at first login. Edit the wording for your company.",
+        "html": services_agreement_html(False),
+    },
+    {
+        "key": SERVICES_KEY_IMPACGO, "doc_type": "agreement", "name": "IMPACGO Freelancer Services Agreement",
+        "description": "IMPACGO's Freelancer Services Agreement with IMPACGO details. Used by IMPACGO only.",
+        "html": services_agreement_html(True),
+    },
     # -- NDA --
     {
         "key": "nda_standard", "doc_type": "nda", "name": "Standard Freelancer NDA",
@@ -222,16 +336,17 @@ def builtin_css() -> str:
 
 
 def ensure_builtin_templates(db: Session, company_id: uuid.UUID) -> None:
-    """Seeds the predefined templates for [company_id] once: only a type that
-    has NO templates at all gets them (a company that deleted or replaced
-    them keeps its own), and only then is the first one made active.
+    """Gives [company_id] its one Freelancer Services Agreement (once).
+
+    * IMPACGO gets the IMPACGO-worded copy; every other company gets the neutral copy filled with its
+      own details -- never IMPACGO's.
+    * It becomes the company's active agreement the first time it is added (this is how the old
+      two-document NDA + Agreement flow is replaced); after that the company's own choice stands -- a copy
+      it edited, switched away from or deleted is never re-added.
+    * Predefined copies HR never edited (version 1, never accepted) keep following the latest wording.
     Flushes; the caller commits."""
     rows = list(db.scalars(select(models.AgreementTemplate).where(
         models.AgreementTemplate.company_id == company_id)))
-    # A predefined template whose content HR never edited (still version 1 --
-    # every content edit bumps the version) and nobody has accepted yet
-    # follows the latest built-in wording / layout; once edited or accepted
-    # it is never touched again.
     by_key = {b["key"]: b for b in BUILTIN_TEMPLATES}
     for t in rows:
         b = by_key.get(t.builtin_key or "")
@@ -239,23 +354,30 @@ def ensure_builtin_templates(db: Session, company_id: uuid.UUID) -> None:
                 and (t.html_body != b["html"] or (t.css_styles or "") != _CSS)
                 and acceptance_count(db, t.id) == 0):
             t.html_body, t.css_styles = b["html"], _CSS
-    types_present = {t.doc_type for t in rows}
-    missing = [d for d in DOC_TYPES if d not in types_present]
-    if not missing:
+    company = db.get(models.Company, company_id)
+    want = SERVICES_KEY_IMPACGO if is_impacgo(company) else SERVICES_KEY
+    already = db.scalar(select(models.AgreementTemplate.id).where(
+        models.AgreementTemplate.company_id == company_id, models.AgreementTemplate.builtin_key == want
+    ).execution_options(include_deleted=True).limit(1))
+    if already is not None:
         db.flush()
         return
+    b = by_key[want]
     now = datetime.datetime.now(datetime.timezone.utc)
     try:
-        # Savepoint: a concurrent first request seeding the same company hits
-        # the builtin / one-active unique indexes -- then theirs stands.
+        # Savepoint: a concurrent first request seeding the same company hits the unique indexes -- theirs stands.
         with db.begin_nested():
-            for doc_type in missing:
-                for i, b in enumerate(t for t in BUILTIN_TEMPLATES if t["doc_type"] == doc_type):
-                    db.add(models.AgreementTemplate(
-                        id=uuid.uuid4(), company_id=company_id, doc_type=doc_type, name=b["name"],
-                        description=b["description"], html_body=b["html"], css_styles=_CSS,
-                        is_active=i == 0, version=1, builtin_key=b["key"], created_at=now, updated_at=now,
-                    ))
+            for other in db.scalars(select(models.AgreementTemplate).where(
+                    models.AgreementTemplate.company_id == company_id,
+                    models.AgreementTemplate.doc_type == "agreement",
+                    models.AgreementTemplate.is_active.is_(True))):
+                other.is_active = False
+            db.flush()  # the partial unique index allows one active per type
+            db.add(models.AgreementTemplate(
+                id=uuid.uuid4(), company_id=company_id, doc_type="agreement", name=b["name"],
+                description=b["description"], html_body=b["html"], css_styles=_CSS,
+                is_active=True, version=1, builtin_key=b["key"], created_at=now, updated_at=now,
+            ))
     except IntegrityError:
         pass
 
@@ -372,12 +494,13 @@ def requires_acceptance(employee: models.Employee | None) -> bool:
 
 
 def pending_templates(db: Session, employee: models.Employee) -> list[models.AgreementTemplate]:
-    """The active NDA / Agreement templates whose current version [employee]
-    hasn't accepted yet (empty for anyone who isn't a Freelancer)."""
+    """The company's active Freelancer Services Agreement, when [employee] hasn't accepted its current
+    version yet (empty for anyone who isn't a Freelancer)."""
     if not requires_acceptance(employee):
         return []
     ensure_builtin_templates(db, employee.company_id)
-    active = [t for t in list_templates(db, employee.company_id) if t.is_active]
+    # One document only: the company's active Freelancer Services Agreement (an old NDA is not asked for).
+    active = [t for t in list_templates(db, employee.company_id, "agreement") if t.is_active]
     accepted = {
         (a.template_id, a.template_version)
         for a in db.scalars(select(models.AgreementAcceptance).where(
@@ -422,3 +545,51 @@ def acceptances_for(db: Session, employee_id: uuid.UUID) -> list[models.Agreemen
         models.AgreementAcceptance.employee_id == employee_id
     ).order_by(models.AgreementAcceptance.accepted_at.desc())))
 
+
+
+# -- Administration: acceptance tracking --------------------------------------
+
+def tracking(db: Session, company_id: uuid.UUID, q: str | None = None, status: str | None = None) -> dict:
+    """Every Freelancer of [company_id] with where they stand on the company's active Freelancer Services
+    Agreement: 'accepted' (current version), 'outdated' (accepted an earlier version / document -- must
+    accept again) or 'pending' (never accepted). Search by name / employee ID; filter by status."""
+    ensure_builtin_templates(db, company_id)
+    current = next((t for t in list_templates(db, company_id, "agreement") if t.is_active), None)
+    company = db.get(models.Company, company_id)
+    emps = [e for e in db.scalars(select(models.Employee).where(models.Employee.company_id == company_id)
+                                  .order_by(models.Employee.first_name, models.Employee.last_name))
+            if crud.is_freelancer(e)]
+    by_emp: dict = {}
+    for a in db.scalars(select(models.AgreementAcceptance).where(
+            models.AgreementAcceptance.company_id == company_id,
+            models.AgreementAcceptance.doc_type == "agreement"
+    ).order_by(models.AgreementAcceptance.accepted_at.desc())):
+        by_emp.setdefault(a.employee_id, []).append(a)
+    needle = (q or "").strip().lower()
+    items, counts = [], {"accepted": 0, "pending": 0, "outdated": 0}
+    for e in emps:
+        name = " ".join(p for p in (_clean(e.first_name), _clean(e.last_name)) if p) or "—"
+        if needle and needle not in name.lower() and needle not in (e.employee_code or "").lower():
+            continue
+        mine = by_emp.get(e.id, [])
+        match = next((a for a in mine if current is not None and a.template_id == current.id
+                      and a.template_version == current.version), None)
+        state = "accepted" if match is not None else ("outdated" if mine else "pending")
+        counts[state] += 1
+        shown = match or (mine[0] if mine else None)
+        items.append({
+            "employee_id": e.id, "employee_name": name, "employee_code": e.employee_code,
+            "company_name": company.name if company is not None else "—", "is_active": bool(e.is_active),
+            "status": state,
+            "agreement_name": shown.template_name if shown is not None else (current.name if current else None),
+            "agreement_version": shown.template_version if shown is not None else (current.version if current else None),
+            "accepted_at": shown.accepted_at if shown is not None else None,
+            "acceptance_id": shown.id if shown is not None else None,
+            "acceptance_count": len(mine),
+        })
+    if status in counts:
+        items = [i for i in items if i["status"] == status]
+    return {
+        "agreement": ({"name": current.name, "version": current.version} if current is not None else None),
+        "counts": counts, "total": len(items), "items": items,
+    }

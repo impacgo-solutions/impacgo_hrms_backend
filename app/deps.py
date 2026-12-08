@@ -1,6 +1,6 @@
 import uuid
 
-from fastapi import Depends, HTTPException
+from fastapi import Depends, HTTPException, Query
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -20,6 +20,51 @@ _OWNER_ROLE_NAME = BUILTIN_ROLES[0]
 # through with explicit limit/offset (the Flutter client does this in
 # AuthAwareHttpClient); `le=500` stays the hard per-request cap.
 DEFAULT_LIST_LIMIT = 100
+MAX_LIST_LIMIT = 500
+
+
+def plain_param(value, default):
+    """A handler argument when the handler may also be called directly as a
+    function (report exports, the Approvals inbox, tests): FastAPI's
+    Query(...) marker there means "not given" -> [default]."""
+    from fastapi.params import Param
+
+    return default if isinstance(value, Param) else value
+
+
+class ListPage:
+    """Reusable limit/offset paging for list endpoints (Performance &
+    Scalability Guide s1/s4): `page: ListPage = Depends()`, then
+    `page.apply(stmt)` on a query that has a deterministic ORDER BY ending
+    in a unique column (id), so rows are never skipped or repeated between
+    pages. `limit` defaults to DEFAULT_LIST_LIMIT and is capped at
+    MAX_LIST_LIMIT. The Flutter client pages any path listed in
+    `_pagedListPaths` (lib/data/api/http_client.dart) automatically -- add
+    the path there when a list endpoint starts using this."""
+
+    def __init__(
+        self,
+        limit: int = Query(DEFAULT_LIST_LIMIT, ge=1, le=MAX_LIST_LIMIT),
+        offset: int = Query(0, ge=0, le=1_000_000),
+    ):
+        self.limit = limit
+        self.offset = offset
+
+    @classmethod
+    def of(cls, page) -> "ListPage":
+        """The handler's `page` argument as a ListPage. When the handler is
+        called directly as a function (the Approvals inbox, report exports
+        and tests do this) the argument is FastAPI's Depends() marker:
+        that means the defaults (first DEFAULT_LIST_LIMIT rows)."""
+        return page if isinstance(page, cls) else cls(limit=DEFAULT_LIST_LIMIT, offset=0)
+
+    def apply(self, stmt):
+        return stmt.limit(self.limit).offset(self.offset)
+
+    def slice(self, rows: list) -> list:
+        """For results that are already built in Python (avoid when the
+        query itself can be limited)."""
+        return rows[self.offset:self.offset + self.limit]
 
 
 def get_current_user(

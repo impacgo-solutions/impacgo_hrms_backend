@@ -8,12 +8,12 @@ import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
-from sqlalchemy import or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy import func, or_, select
+from sqlalchemy.orm import Session, selectinload
 
 from .. import compliance, crud, models, shift_reminders
 from ..database import get_db
-from ..deps import get_current_user, has_column_access, require_report
+from ..deps import get_current_user, has_column_access, plain_param, require_report
 
 router = APIRouter(prefix="/api", tags=["compliance"])
 
@@ -70,12 +70,21 @@ class ComplianceRowOut(BaseModel):
     resolved_at: datetime.datetime | None = None
 
 
+SCREEN_ROW_LIMIT = 5000
+EXPORT_ROW_LIMIT = 50000
+
+
 class ComplianceReportOut(BaseModel):
     rows: list[ComplianceRowOut]
+    # Counts over EVERY matching exception, not just the returned rows.
     total: int
     open: int
     resolved: int
     by_type: dict[str, int]
+    # True when more than row_limit exceptions matched: `rows` holds the
+    # newest row_limit of them (narrow the filters, or export).
+    truncated: bool = False
+    row_limit: int = SCREEN_ROW_LIMIT
 
 
 def _settings_out(db: Session, user: models.User) -> ComplianceSettingsIO:
@@ -203,10 +212,14 @@ def compliance_report(
     employee_id: list[uuid.UUID] | None = Query(default=None),
     manager_id: list[uuid.UUID] | None = Query(default=None),
     department_id: uuid.UUID | None = Query(default=None),
+    # Rows returned for the screen (newest first); totals always cover every
+    # match. The CSV / PDF export asks for up to EXPORT_ROW_LIMIT.
+    row_limit: int = Query(default=SCREEN_ROW_LIMIT, ge=1, le=EXPORT_ROW_LIMIT),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
     access: crud.ReportAccess = Depends(require_report("compliance")),
 ):
+    row_limit = plain_param(row_limit, SCREEN_ROW_LIMIT)
     company_id = current_user.company_id
     # L-23: an inverted range is a client error, not an empty report.
     if from_date and to_date and from_date > to_date:
@@ -239,7 +252,18 @@ def compliance_report(
                         models.Employee.dotted_line_manager_id.in_(manager_id)))
     if department_id:
         q = q.where(models.Employee.department_id == department_id)
-    rows = db.execute(q.limit(5000)).all()
+    # Totals / open / resolved / by-type over EVERY matching exception (one
+    # aggregate query) -- they used to be counted from the capped row list,
+    # so past the cap the KPI tiles under-counted.
+    counts = db.execute(
+        q.with_only_columns(
+            models.ComplianceException.status, models.ComplianceException.exception_type, func.count(),
+        ).order_by(None).group_by(models.ComplianceException.status, models.ComplianceException.exception_type)
+    ).all()
+    # Department preloaded in one query (was one lazy load per row).
+    rows = db.execute(q.options(selectinload(models.Employee.department)).limit(row_limit + 1)).all()
+    truncated = len(rows) > row_limit
+    rows = rows[:row_limit]
     names = crud.employee_display_names_bulk(db, {e.reporting_manager_id for _r, e in rows if e.reporting_manager_id})
     out = [ComplianceRowOut(
         id=r.id, employee_id=e.id, employee_name=f"{e.first_name} {e.last_name or ''}".strip(),
@@ -253,7 +277,12 @@ def compliance_report(
         status=r.status, resolution=r.resolution, resolved_at=r.resolved_at,
     ) for r, e in rows]
     by_type: dict[str, int] = {}
-    for x in out:
-        by_type[x.exception_label] = by_type.get(x.exception_label, 0) + 1
-    return ComplianceReportOut(rows=out, total=len(out), open=sum(1 for x in out if x.status == "open"),
-                               resolved=sum(1 for x in out if x.status == "resolved"), by_type=by_type)
+    total = open_count = resolved_count = 0
+    for st, etype, n in counts:
+        total += n
+        open_count += n if st == "open" else 0
+        resolved_count += n if st == "resolved" else 0
+        label = compliance.TYPES.get(etype, etype)
+        by_type[label] = by_type.get(label, 0) + n
+    return ComplianceReportOut(rows=out, total=total, open=open_count, resolved=resolved_count,
+                               by_type=by_type, truncated=truncated, row_limit=row_limit)

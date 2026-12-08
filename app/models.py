@@ -7,6 +7,22 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .database import Base
 
+
+class SoftDeleteExtraMixin:
+    """Soft-delete audit columns for tables that already carry deleted_at
+    (job openings / candidates / applications). See soft_delete.py."""
+
+    deleted_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    delete_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class SoftDeleteMixin(SoftDeleteExtraMixin):
+    """Soft delete (db/2026_11_30_soft_delete.sql must be applied): a row is
+    live while deleted_at IS NULL. soft_delete.py filters deleted rows out of
+    every ORM SELECT centrally and provides delete / restore / trash."""
+
+    deleted_at: Mapped[datetime.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
 # These models map onto tables in the tenant schema, resolved via PostgreSQL search_path
 # (created from the project's real database dump). They intentionally map
 # only the columns this backend needs — the tables carry additional
@@ -74,7 +90,7 @@ class Company(Base):
     updated_at: Mapped[datetime.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
-class Branch(Base):
+class Branch(SoftDeleteMixin, Base):
     __tablename__ = "core_branches"
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
@@ -108,7 +124,7 @@ class Branch(Base):
     updated_at: Mapped[datetime.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
-class BusinessUnit(Base):
+class BusinessUnit(SoftDeleteMixin, Base):
     """Maps to core.business_units — a manual addition, see
     backend/db/manual_schema_additions.sql. Queries against this table 404
     with a clear Postgres error until that table is created."""
@@ -136,7 +152,7 @@ class BusinessUnit(Base):
     )
 
 
-class Department(Base):
+class Department(SoftDeleteMixin, Base):
     __tablename__ = "core_departments"
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
@@ -201,7 +217,7 @@ class DepartmentHrRepresentative(Base):
     )
 
 
-class SubDepartment(Base):
+class SubDepartment(SoftDeleteMixin, Base):
     """Maps to core.sub_departments — a manual addition, see
     backend/db/manual_schema_additions.sql section 1."""
 
@@ -284,6 +300,10 @@ class Employee(Base):
     # ISO 4217 code of the rate above (backend/db/add_freelancer_onboarding.sql);
     # NULL = the company's default currency (every rate set before this).
     contract_rate_currency: Mapped[str | None] = mapped_column(String(3), nullable=True)
+    # Freelancer fixed monthly stipend -- OFF by default (backend/db/2026_12_09_freelancer_stipend.sql); the
+    # amount is in the rate currency above.
+    freelancer_stipend_enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
+    freelancer_stipend_monthly: Mapped[float | None] = mapped_column(Numeric(12, 2), nullable=True)
     # Intern employees only (backend/db/add_employee_internship_period.sql):
     # the internship period (N days / months) and its computed last day.
     internship_duration: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -387,6 +407,12 @@ class User(Base):
     updated_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     updated_at: Mapped[datetime.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
+    # Phase 3 soft delete of users (db/021_soft_delete_users.sql): NULL deleted_at = live.
+    deleted_at: Mapped[datetime.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    deleted_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    delete_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    purge_after: Mapped[datetime.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
     employee: Mapped["Employee | None"] = relationship()
 
 
@@ -406,6 +432,11 @@ class AdminUser(Base):
     created_at: Mapped[datetime.datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=datetime.datetime.utcnow
     )
+    # Phase 3 soft delete of users (db/021_soft_delete_users.sql): NULL deleted_at = live.
+    deleted_at: Mapped[datetime.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    deleted_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    delete_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    purge_after: Mapped[datetime.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class PublicUser(Base):
@@ -430,6 +461,11 @@ class PublicUser(Base):
     # Run: ALTER TABLE public.users ADD COLUMN IF NOT EXISTS employee_id uuid;
     #      UPDATE public.users SET employee_id = id WHERE employee_id IS NULL;
     employee_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    # Phase 3 soft delete of users (db/021_soft_delete_users.sql): NULL deleted_at = live.
+    deleted_at: Mapped[datetime.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    deleted_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    delete_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    purge_after: Mapped[datetime.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class Tenant(Base):
@@ -545,7 +581,7 @@ class UserRole(Base):
     role: Mapped["Role"] = relationship()
 
 
-class Role(Base):
+class Role(SoftDeleteMixin, Base):
     __tablename__ = "core_roles"
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
@@ -707,7 +743,7 @@ class DesignationPermission(Base):
     )
 
 
-class Band(Base):
+class Band(SoftDeleteMixin, Base):
     """core.bands -- tenant-specific Band master (see backend/db/
     add_core_bands_table.sql). Deliberately independent of Designation.band
     (the free-text label above, grouping designation titles) and of
@@ -733,7 +769,7 @@ class Band(Base):
     updated_at: Mapped[datetime.datetime] = mapped_column(DateTime(timezone=True), default=datetime.datetime.utcnow)
 
 
-class Shift(Base):
+class Shift(SoftDeleteMixin, Base):
     __tablename__ = "hcm_shifts"
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
@@ -754,7 +790,7 @@ class Shift(Base):
     max_breaks: Mapped[int] = mapped_column(SmallInteger, default=1)
 
 
-class Holiday(Base):
+class Holiday(SoftDeleteMixin, Base):
     __tablename__ = "hcm_holidays"
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
@@ -806,7 +842,7 @@ class HolidayImport(Base):
 LEAVE_TYPE_DEFAULT_EMPLOYMENT_TYPES = ("full_time", "part_time", "intern")
 
 
-class LeaveType(Base):
+class LeaveType(SoftDeleteMixin, Base):
     __tablename__ = "hcm_leave_types"
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
@@ -1030,9 +1066,11 @@ class SalaryComponent(Base):
     component_type: Mapped[str] = mapped_column(String(22))
     calc_type: Mapped[str] = mapped_column(String(10), default="fixed")
     is_taxable: Mapped[bool] = mapped_column(Boolean, default=True)
+    # Inactive components stay on old payslips but can't go into new structures.
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true")
 
 
-class SalaryStructure(Base):
+class SalaryStructure(SoftDeleteMixin, Base):
     """Backs Payroll > Salary Structure / My Salary Structure -- previously
     those tabs showed a fixed, hardcoded formula table with no backend at
     all (see payroll_seed_data.py's own docstring on why nothing was
@@ -1087,7 +1125,7 @@ class SalaryStructureLine(Base):
     component: Mapped["SalaryComponent"] = relationship()
 
 
-class SalaryStructureAssignment(Base):
+class SalaryStructureAssignment(SoftDeleteMixin, Base):
     __tablename__ = "hcm_salary_structure_assignments"
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
@@ -1109,7 +1147,7 @@ class SalaryStructureAssignment(Base):
     structure: Mapped["SalaryStructure"] = relationship()
 
 
-class SalaryStructureAssignmentOverride(Base):
+class SalaryStructureAssignmentOverride(SoftDeleteMixin, Base):
     """Phase 1 of the salary-structure redesign: lets one specific
     employee's assignment deviate from their structure's own formula on a
     single component (e.g. "Transport = ₹2,000 flat for this person"),
@@ -1242,6 +1280,46 @@ class PayrollArrear(Base):
     created_at: Mapped[datetime.datetime] = mapped_column(DateTime(timezone=True))
 
 
+class PayrollSalaryHold(Base):
+    """Payroll redesign: one hold of one payslip's salary
+    (db/2026_12_03_payroll_redesign.sql). Active while released_at is None
+    (at most one active hold per slip). Held net pay is left out of the
+    bank file. source: 'manual' | 'auto_bank' (no bank account at lock)."""
+
+    __tablename__ = "hcm_payroll_salary_holds"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    company_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    payroll_run_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("hcm_payroll_runs.id"))
+    slip_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("hcm_salary_slips.id"))
+    employee_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("core_employees.id"))
+    reason: Mapped[str] = mapped_column(String(300))
+    source: Mapped[str] = mapped_column(String(12), default="manual")
+    held_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    held_at: Mapped[datetime.datetime] = mapped_column(DateTime(timezone=True))
+    released_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    released_at: Mapped[datetime.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    release_note: Mapped[str | None] = mapped_column(String(300), nullable=True)
+
+
+class PayrollStatutoryFiling(Base):
+    """Payroll redesign: a run's statutory payment / return (tds | pf | esi |
+    pt) marked filed (db/2026_12_03_payroll_redesign.sql)."""
+
+    __tablename__ = "hcm_payroll_statutory_filings"
+    __table_args__ = (UniqueConstraint("payroll_run_id", "kind", name="uq_payroll_statutory_filings_run_kind"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    company_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    payroll_run_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("hcm_payroll_runs.id"))
+    kind: Mapped[str] = mapped_column(String(10))
+    amount: Mapped[float] = mapped_column(Numeric(14, 2), default=0)
+    reference: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    filed_on: Mapped[datetime.date | None] = mapped_column(Date, nullable=True)
+    filed_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    filed_at: Mapped[datetime.datetime] = mapped_column(DateTime(timezone=True))
+
+
 class LoanRecovery(Base):
     """M-31: one loan's EMI recovered on one slip; applied to the loan's
     outstanding balance when the run is locked (applied_at)."""
@@ -1289,7 +1367,7 @@ class SalarySlip(Base):
     deduction_carry_forward: Mapped[float] = mapped_column(Numeric(14, 2), default=0)
 
 
-class ExpenseClaim(Base):
+class ExpenseClaim(SoftDeleteMixin, Base):
     """Backs both Payroll > Reimbursements (a single-line claim) and, in a
     later phase, Travel & Expenses' fuller multi-line Expense Reports —
     same underlying entity, core.expense_claim_lines carries the detail."""
@@ -1394,7 +1472,7 @@ class ExpenseClaimLine(Base):
     receipt_attachment_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
 
 
-class ExpenseClaimType(Base):
+class ExpenseClaimType(SoftDeleteMixin, Base):
     """Configurable Expense Claim Types (Calls, Food, Medical, Others, Travel
     by default) used by the expense claim form and travel costing."""
 
@@ -1507,7 +1585,7 @@ class TaxDeclaration(Base):
     status: Mapped[str] = mapped_column(String(12), default="draft")
 
 
-class JobOpening(Base):
+class JobOpening(SoftDeleteExtraMixin, Base):
     __tablename__ = "hcm_job_openings"
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
@@ -1561,7 +1639,7 @@ class JobOpening(Base):
     department: Mapped["Department | None"] = relationship()
 
 
-class Candidate(Base):
+class Candidate(SoftDeleteExtraMixin, Base):
     __tablename__ = "hcm_candidates"
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
@@ -1598,7 +1676,7 @@ class Candidate(Base):
     deleted_at: Mapped[datetime.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
-class JobApplication(Base):
+class JobApplication(SoftDeleteExtraMixin, Base):
     __tablename__ = "hcm_job_applications"
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
@@ -1704,8 +1782,12 @@ class Interview(Base):
     participants: Mapped[list["InterviewParticipant"]] = relationship(
         back_populates="interview", cascade="all, delete-orphan"
     )
+    # Chronological (then id): the order used to be whatever the database
+    # returned, so it could differ between a lazy load and a list's
+    # selectinload of the same interview.
     feedback_entries: Mapped[list["InterviewFeedback"]] = relationship(
-        back_populates="interview", cascade="all, delete-orphan"
+        back_populates="interview", cascade="all, delete-orphan",
+        order_by="(InterviewFeedback.submitted_at, InterviewFeedback.id)",
     )
 
 
@@ -2123,7 +2205,7 @@ class Certification(Base):
     expiry_date: Mapped[datetime.date | None] = mapped_column(Date, nullable=True)
 
 
-class BenefitCategory(Base):
+class BenefitCategory(SoftDeleteMixin, Base):
     """Maps to hcm.benefit_categories — a manual addition, see
     backend/db/manual_schema_additions.sql section 3. Backs only the
     *custom* categories added via New Benefit Plan — the 10 built-in cards
@@ -2147,7 +2229,7 @@ class BenefitCategory(Base):
     )
 
 
-class BenefitCategoryItem(Base):
+class BenefitCategoryItem(SoftDeleteMixin, Base):
     __tablename__ = "hcm_benefit_category_items"
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
@@ -2204,7 +2286,7 @@ class EmployeeBenefits(Base):
     wellness_program: Mapped[bool] = mapped_column(Boolean, default=False)
 
 
-class AssetInventoryItem(Base):
+class AssetInventoryItem(SoftDeleteMixin, Base):
     """Maps to hcm.asset_inventory — a manual addition, see
     backend/db/manual_schema_additions.sql section 4. Not employee-linked,
     so unlike assignments/returns below, this is safe to hydrate + create."""
@@ -2235,7 +2317,7 @@ class AssetInventoryItem(Base):
     finance_error: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
-class AssetImage(Base):
+class AssetImage(SoftDeleteMixin, Base):
     """An image attached to an asset (db/add_asset_images.sql). The file
     lives under uploads/asset_image/<asset_id>/ and is served only through
     the authenticated /media route (media_access.authorize)."""
@@ -2322,7 +2404,7 @@ class AssetRecoveryDeduction(Base):
     asset_assignment: Mapped["AssetAssignment | None"] = relationship()
 
 
-class DocumentRecord(Base):
+class DocumentRecord(SoftDeleteMixin, Base):
     """Backs Upload Document (People > Employee Documents). Picking a mock
     (not-yet-hydrated) employee still shows the upload locally immediately
     either way (best-effort, same fallback pattern as every other write in
@@ -2361,7 +2443,7 @@ class EmployeeDocumentMeta(Base):
     )
 
 
-class PolicyDocument(Base):
+class PolicyDocument(SoftDeleteMixin, Base):
     """Maps to hcm.policy_documents — a manual addition, see
     backend/db/manual_schema_additions.sql section 5. Backs both Company
     Policies (doc_kind='policy') and Templates (doc_kind='template') —
@@ -2383,7 +2465,7 @@ class PolicyDocument(Base):
     file_url: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
-class PayslipHtmlTemplate(Base):
+class PayslipHtmlTemplate(SoftDeleteMixin, Base):
     """Maps to hcm.payslip_html_templates -- the company's own HTML+CSS
     payslip design (Documents > Templates > Payslip Template), distinct
     from CompanySettings.payslip_template's older JSON "layout toggles"
@@ -2414,7 +2496,7 @@ class PayslipHtmlTemplate(Base):
     updated_at: Mapped[datetime.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
-class OfferLetterHtmlTemplate(Base):
+class OfferLetterHtmlTemplate(SoftDeleteMixin, Base):
     """Maps to hcm.offer_letter_html_templates -- the company's own HTML+CSS
     offer letter design (Documents > Templates > Offer Letter Template).
     Identical shape/semantics to PayslipHtmlTemplate above -- several named
@@ -2440,7 +2522,7 @@ class OfferLetterHtmlTemplate(Base):
     updated_at: Mapped[datetime.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
-class InternOfferLetterHtmlTemplate(Base):
+class InternOfferLetterHtmlTemplate(SoftDeleteMixin, Base):
     """Documents > Templates > Intern Offer Letter -- the letter used for
     offers whose employment type is Intern (every other offer keeps using
     OfferLetterHtmlTemplate). Same shape / one-active semantics as
@@ -2622,7 +2704,7 @@ class ProjectStatusHistory(Base):
     remarks: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
-class WorkEntry(Base):
+class WorkEntry(SoftDeleteMixin, Base):
     """Maps to acme.pm_time_entries (actual DB schema)."""
 
     __tablename__ = "pm_time_entries"
@@ -2772,7 +2854,7 @@ class OvertimeCompensation(Base):
     created_at: Mapped[datetime.datetime] = mapped_column(DateTime(timezone=True))
 
 
-class Timesheet(Base):
+class Timesheet(SoftDeleteMixin, Base):
     """Maps to acme.pm_timesheets (actual DB schema)."""
 
     __tablename__ = "pm_timesheets"
@@ -2903,7 +2985,7 @@ class TaskHistory(Base):
     created_at: Mapped[datetime.datetime] = mapped_column(DateTime(timezone=True))
 
 
-class TravelRequestModel(Base):
+class TravelRequestModel(SoftDeleteMixin, Base):
     """Maps to hcm.travel_requests — a manual addition, see
     backend/db/manual_schema_additions.sql section 9. Same self-service
     create-only wiring as WorkEntry: New Travel Request always targets the
@@ -3225,7 +3307,7 @@ class AuditLog(Base):
     user: Mapped["User | None"] = relationship()
 
 
-class Attachment(Base):
+class Attachment(SoftDeleteMixin, Base):
     """Maps to core.attachments -- generic polymorphic file attachment keyed
     by (entity_type, entity_id). First (and so far only) user: supporting
     documents on a leave request (e.g. a medical certificate) uploaded via
@@ -3428,7 +3510,7 @@ class LeaveAllocation(Base):
     leave_type: Mapped["LeaveType"] = relationship()
 
 
-class ProjectAllocation(Base):
+class ProjectAllocation(SoftDeleteMixin, Base):
     """Maps to acme.pm_resource_allocations (actual DB schema)."""
 
     __tablename__ = "pm_resource_allocations"
@@ -3832,7 +3914,21 @@ class CompanySettings(Base):
     # MIN(Basic, pf_wage_ceiling) * 12%, computed by the engine rather than
     # an admin typing a rupee figure that silently goes stale for anyone
     # whose Basic sits below (or the ceiling itself changes).
-    pf_wage_ceiling: Mapped[float] = mapped_column(Numeric(10, 2), default=15000)
+    # NULL = use the government ceiling in force (app/statutory_rules.py);
+    # a number is the company's own (higher-wages) ceiling.
+    pf_wage_ceiling: Mapped[float | None] = mapped_column(Numeric(10, 2), nullable=True)
+    # Which statutory schemes this company runs. PF / ESI default on (they
+    # still only apply where a structure carries the component); PT is off
+    # until a state is chosen. See db/2026_12_07_statutory_rules.sql.
+    pf_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    esi_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    pt_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    pt_state: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    pf_on_actual_basic: Mapped[bool] = mapped_column(Boolean, default=False)
+    payroll_review_required: Mapped[bool] = mapped_column(Boolean, default=False)
+    # What one Loss of Pay day costs: 'calendar' = monthly pay / days in the month (default),
+    # 'fixed30' = / 30, 'working' = / working days of the month.
+    lop_day_basis: Mapped[str] = mapped_column(String(12), default="calendar", server_default="calendar")
 
     # Payroll Settings > Deductions Configuration -- gates
     # crud._compute_and_write_slip's LOP / Asset-recovery deduction lines.
@@ -3847,6 +3943,23 @@ class CompanySettings(Base):
     # Days before a contract's end date that the expiry alert goes out
     # (backend/db/add_contract_expiry.sql); NULL = 3.
     contract_expiry_notice_days: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
+
+
+class StatutoryRule(Base):
+    """A dated company override of a built-in statutory default."""
+
+    __tablename__ = "hcm_statutory_rule"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    company_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("core_companies.id"))
+    code: Mapped[str] = mapped_column(String(40))
+    state: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    value: Mapped[float | None] = mapped_column(Numeric(14, 4), nullable=True)
+    slabs: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    effective_from: Mapped[datetime.date] = mapped_column(Date)
+    note: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    created_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    created_at: Mapped[datetime.datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
 class EmployeeRateHistory(Base):
@@ -4224,7 +4337,7 @@ class Notification(Base):
 # admin-defined records workspace; access is granted per EMPLOYEE (not per
 # role) through CustomModuleAssignment.actions.
 
-class CustomModule(Base):
+class CustomModule(SoftDeleteMixin, Base):
     __tablename__ = "core_custom_modules"
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -4259,7 +4372,7 @@ class CustomModuleAssignment(Base):
     updated_at: Mapped[datetime.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
-class CustomModuleRecord(Base):
+class CustomModuleRecord(SoftDeleteMixin, Base):
     __tablename__ = "core_custom_module_records"
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -4359,8 +4472,38 @@ class EmailLog(Base):
     claimed_at: Mapped[datetime.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
+class ReportExportJob(Base):
+    """A background report export (Performance & Scalability Guide s7):
+    queued by POST /api/reports/export-jobs, run by
+    app/report_export_jobs.py (claimed with FOR UPDATE SKIP LOCKED, so any
+    number of backend processes is safe), downloaded by its owner only.
+    status: queued | running | done | failed | expired. Maps to
+    core_report_export_jobs (backend/db/2026_12_03_report_export_jobs.sql)."""
 
-class ExitLetterHtmlTemplate(Base):
+    __tablename__ = "core_report_export_jobs"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    company_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    user_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    report_type: Mapped[str] = mapped_column(String(40))
+    title: Mapped[str] = mapped_column(String(150))
+    format: Mapped[str] = mapped_column(String(10), default="csv")
+    request: Mapped[dict] = mapped_column(JSONB, default=dict)
+    status: Mapped[str] = mapped_column(String(12), default="queued")
+    file_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    file_path: Mapped[str | None] = mapped_column(Text, nullable=True)
+    file_size: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    row_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    started_at: Mapped[datetime.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    heartbeat_at: Mapped[datetime.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    expires_at: Mapped[datetime.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class ExitLetterHtmlTemplate(SoftDeleteMixin, Base):
     """Documents > Templates > Experience & Relieving Letter Template -- the
     company's own HTML+CSS design for the combined exit letter. Same shape
     and semantics as OfferLetterHtmlTemplate -- several named templates may
@@ -4391,7 +4534,7 @@ class ExitLetterHtmlTemplate(Base):
     updated_at: Mapped[datetime.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
-class EmailHtmlTemplate(Base):
+class EmailHtmlTemplate(SoftDeleteMixin, Base):
     """Documents > Templates > Email Templates -- a company's own HTML+CSS
     design for a transactional email content template (approvals, leave
     decisions, interview/candidate messages, reward & promotion
@@ -4414,6 +4557,28 @@ class EmailHtmlTemplate(Base):
     created_at: Mapped[datetime.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     updated_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     updated_at: Mapped[datetime.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class EmployeeOffboardingEvent(Base):
+    """One deactivation / re-activation of an employee (Freelancers today): who, when, why, and what was
+    still open. Append-only history -- never updated or deleted. Maps to hcm_employee_offboarding_log
+    (backend/db/2026_12_08_employee_offboarding_log.sql)."""
+
+    __tablename__ = "hcm_employee_offboarding_log"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    company_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("core_companies.id"))
+    employee_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("core_employees.id"))
+    action: Mapped[str] = mapped_column(String(12))  # 'deactivate' | 'reactivate'
+    reason: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    effective_date: Mapped[datetime.date | None] = mapped_column(Date, nullable=True)
+    status_before: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    status_after: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    open_items: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    performed_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    performed_at: Mapped[datetime.datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.datetime.now(datetime.timezone.utc))
 
 
 class FreelancerDefaults(Base):
@@ -4440,7 +4605,7 @@ class FreelancerDefaults(Base):
     updated_at: Mapped[datetime.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
-class AgreementTemplate(Base):
+class AgreementTemplate(SoftDeleteMixin, Base):
     """Documents > Templates > NDA / Freelancer Agreement: HTML+CSS documents
     a Freelancer reviews and accepts on first login. Several per type, one
     active (the one freelancers must accept). builtin_key marks the
@@ -4524,7 +4689,7 @@ class ExitLetter(Base):
     generated_at: Mapped[datetime.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
-class AppointmentLetterTemplate(Base):
+class AppointmentLetterTemplate(SoftDeleteMixin, Base):
     """Documents > Templates > Appointment Letter: an HTML+CSS design.
     Several per company, at most one active; version bumped on each save.
     Seal / signature images live under uploads/appointment_letter_asset/
@@ -4718,6 +4883,7 @@ class LearningDocument(Base):
     is_deleted: Mapped[bool] = mapped_column(Boolean, default=False)
     deleted_at: Mapped[datetime.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     deleted_by_user_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    delete_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     updated_at: Mapped[datetime.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -4743,6 +4909,7 @@ class LearningFolder(Base):
     is_deleted: Mapped[bool] = mapped_column(Boolean, default=False)
     deleted_at: Mapped[datetime.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     deleted_by_user_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    delete_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 class LearningDocumentHistory(Base):
@@ -4804,7 +4971,7 @@ class TenantEmailSettings(Base):
     updated_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
 
 
-class FormFieldOption(Base):
+class FormFieldOption(SoftDeleteMixin, Base):
     """Administration > Form Configuration: one selectable option of a
     configurable dropdown (built-in field key like 'travel.type', or
     'custom.<custom field id>'). `value` is what records store, `label` what
@@ -4825,7 +4992,7 @@ class FormFieldOption(Base):
     updated_at: Mapped[datetime.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
-class CustomFieldDef(Base):
+class CustomFieldDef(SoftDeleteMixin, Base):
     """An admin-defined extra field on one of the configurable forms."""
 
     __tablename__ = "hcm_custom_fields"

@@ -295,6 +295,7 @@ INTERN_OFFER_LAYOUT = (
     'projects that build on your existing skills while broadening your practical knowledge as an intern.</p>'
     '<table class="terms">'
     '<tr><td class="k">Internship Role</td><td>{{internship_title}}</td></tr>'
+    '<tr><td class="k">Designation</td><td>{{designation}}</td></tr>'
     '<tr><td class="k">Department</td><td>{{department}}</td></tr>'
     '<tr><td class="k">Duration</td><td>{{internship_start_date}} to {{internship_end_date}} ({{internship_duration}})</td></tr>'
     '<tr><td class="k">Mode</td><td>{{internship_mode}}</td></tr>'
@@ -311,9 +312,8 @@ INTERN_OFFER_LAYOUT = (
     '</div>'
     '<div class="doc-sign"><p>Yours sincerely,</p><p>For <strong>{{company_legal_name}}</strong></p>'
     '<div class="space"></div><p><strong>{{signatory_name}}</strong></p><p>{{signatory_designation}}</p></div>'
-    '<div class="doc-accept"><strong>Acceptance</strong><br />I, {{intern_name}}, accept this internship offer on '
-    'the terms stated above.<div class="row"><div>Signature: ____________________</div>'
-    '<div>Date: ____________________</div></div></div>'
+    '<div class="doc-accept"><strong>Acceptance</strong><br />To accept this internship offer, please reply to this '
+    'email confirming your acceptance of the terms and conditions mentioned above.</div>'
     '</div>'
 )
 
@@ -479,7 +479,8 @@ def _sample_values(db: Session, company, doc_type: str) -> dict[str, str]:
                   "offered_ctc_in_words": "Six Lakh Rupees Only"},
         "intern_offer": {"intern_name": "Surakathula Momina", "college": "B.Tech, GITAM University",
                          "intern_email": "intern@example.com", "intern_phone": "+91 89518 72393",
-                         "internship_title": "Full Stack Development Intern", "department": "Engineering",
+                         "internship_title": "Full Stack Development Intern", "designation": "Full Stack Development Intern",
+                         "department": "Engineering",
                          "internship_start_date": "1 June 2026", "internship_end_date": "30 June 2026",
                          "internship_duration": "one-month", "internship_mode": "Online (Remote)",
                          "working_hours": "10:00 AM – 5:00 PM", "stipend": "Unpaid",

@@ -5,13 +5,14 @@ claim form needs (who can be Expense Approver)."""
 import datetime
 import uuid
 
+from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
-from .. import crud, form_config, models, schemas, travel_expense as te
+from .. import crud, form_config, models, schemas, soft_delete, travel_expense as te
 from ..database import get_db
-from ..deps import get_current_user, require_module_enabled, require_permission
+from ..deps import ListPage, get_current_user, require_module_enabled, require_permission
 
 router = APIRouter(
     prefix="/api", tags=["travel"],
@@ -173,6 +174,7 @@ def update_expense_claim_type(
 @router.delete("/expense-claim-types/{type_id}", status_code=204)
 def delete_expense_claim_type(
     type_id: uuid.UUID,
+    reason: Annotated[str | None, Query(max_length=500)] = None,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(require_permission("travel_expense_approval")),
 ):
@@ -182,8 +184,9 @@ def delete_expense_claim_type(
         raise HTTPException(
             status_code=409,
             detail=f"'{row.name}' is used by {used} expense row{'s' if used != 1 else ''}; deactivate it instead of deleting it.")
-    crud.create_audit_log(db, current_user.company_id, current_user.id, "delete", "expense_claim_type", row.id)
-    db.delete(row)
+    crud.create_audit_log(db, current_user.company_id, current_user.id, "soft_delete", "expense_claim_type", row.id,
+                          changes={"reason": reason})
+    soft_delete.mark_deleted(db, row, reason, current_user.id)
     db.commit()
 
 
@@ -203,11 +206,13 @@ def _advance_out(db: Session, a: models.EmployeeAdvance, names: dict | None = No
 def list_employee_advances(
     employee_id: uuid.UUID | None = None,
     only_open: bool = False,
+    page: ListPage = Depends(),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
     """Advances you may see: your own, plus those of people whose claims you can see.
     only_open keeps those with something still unclaimed."""
+    page = ListPage.of(page)
     stmt = select(models.EmployeeAdvance).where(models.EmployeeAdvance.company_id == current_user.company_id)
     visible = crud.get_visible_employee_ids_for_requests(db, current_user, "expense_claim")
     if employee_id is not None:
@@ -216,10 +221,14 @@ def list_employee_advances(
         stmt = stmt.where(models.EmployeeAdvance.employee_id == employee_id)
     elif visible is not None:
         stmt = stmt.where(models.EmployeeAdvance.employee_id.in_(set(visible) | {current_user.employee_id}))
-    rows = db.scalars(stmt.order_by(models.EmployeeAdvance.posting_date.desc(), models.EmployeeAdvance.id)).all()
+    stmt = stmt.order_by(models.EmployeeAdvance.posting_date.desc(), models.EmployeeAdvance.id)
+    # Without only_open the page is cut in SQL; with it, "still unclaimed"
+    # is computed per advance, so the page is cut after that filter (a
+    # short page must mean the end of the list -- the client stops there).
+    rows = db.scalars(stmt if only_open else page.apply(stmt)).all()
     names = crud.employee_display_names_bulk(db, {a.employee_id for a in rows})
     out = [_advance_out(db, a, names) for a in rows]
-    return [a for a in out if a.available > 0] if only_open else out
+    return page.slice([a for a in out if a.available > 0]) if only_open else out
 
 
 @router.post("/employee-advances", response_model=schemas.EmployeeAdvanceOut, status_code=201)

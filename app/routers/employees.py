@@ -4,9 +4,9 @@ import os
 import uuid
 from datetime import date, datetime, timezone
 
-from typing import Optional
+from typing import Annotated, Optional
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile
 from fastapi.responses import FileResponse
 from datetime import timedelta
 
@@ -102,19 +102,36 @@ def list_employees(
     return page
 
 
+def _set_next_cursor(response: Response, cursor: str) -> None:
+    response.headers["X-Next-Cursor"] = cursor
+    response.headers["Access-Control-Expose-Headers"] = "X-Next-Cursor"
+
+
 @router.get("/lifecycle-events", response_model=list[schemas.TransferEventOut])
 def list_lifecycle_events(
     limit: int | None = Query(default=DEFAULT_LIST_LIMIT, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(require_people_access("view")),
+    # Keyset paging (Performance & Scalability Guide s2): a full page carries
+    # the next page's cursor in X-Next-Cursor; no header = last page.
+    cursor: str | None = None,
+    response: Response = None,
 ):
     company = db.get(models.Company, current_user.company_id)
     out = []
-    for row in crud.list_lifecycle_events(
-        db, company.id, limit=limit, offset=offset,
-        visible_ids=crud.get_people_directory_visible_ids(db, current_user),
-    ):
+    try:
+        rows = crud.list_lifecycle_events(
+            db, company.id, limit=limit, offset=offset,
+            visible_ids=crud.get_people_directory_visible_ids(db, current_user),
+            cursor=cursor,
+        )
+    except crud.InvalidCursor as exc:
+        raise HTTPException(status_code=400, detail="Invalid pagination cursor") from exc
+    if isinstance(response, Response) and limit is not None and rows and len(rows) == limit:
+        last = rows[-1]["event"]
+        _set_next_cursor(response, crud.encode_cursor(last.event_date.isoformat(), last.id))
+    for row in rows:
         e = row["event"]
         is_promotion = e.to_designation_id is not None and e.to_designation_id != e.from_designation_id
         if is_promotion:
@@ -259,13 +276,26 @@ def list_exit_requests(
     offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(require_people_access("view")),
+    # Keyset paging (Performance & Scalability Guide s2): a full page carries
+    # the next page's cursor in X-Next-Cursor; no header = last page.
+    # exit_request_id: just that request (a notification deep link).
+    cursor: str | None = None,
+    exit_request_id: uuid.UUID | None = None,
+    response: Response = None,
 ):
     company = db.get(models.Company, current_user.company_id)
     out = []
-    for row in crud.list_exit_requests(
-        db, company.id, limit=limit, offset=offset,
-        visible_ids=crud.get_people_directory_visible_ids(db, current_user),
-    ):
+    try:
+        rows = crud.list_exit_requests(
+            db, company.id, limit=limit, offset=offset,
+            visible_ids=crud.get_people_directory_visible_ids(db, current_user),
+            cursor=cursor, exit_request_id=exit_request_id,
+        )
+    except crud.InvalidCursor as exc:
+        raise HTTPException(status_code=400, detail="Invalid pagination cursor") from exc
+    if isinstance(response, Response) and limit is not None and rows and len(rows) == limit:
+        _set_next_cursor(response, crud.encode_cursor(rows[-1]["sort_date"].isoformat(), rows[-1]["id"]))
+    for row in rows:
         notice_days = (
             (row["last_working_day"] - row["resignation_date"]).days
             if row["last_working_day"]
@@ -318,6 +348,9 @@ def list_exit_request_records(
     offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
+    # Only rows with this raw status (the Approvals inbox fallback asks for
+    # 'pending'). Plain default: approval_inbox calls this handler directly.
+    status: str | None = None,
 ):
     """Raw exit request rows (any status) for the Approvals inbox -- distinct
     from GET /exit-requests, which is the Offboarding tab's read-only
@@ -326,7 +359,7 @@ def list_exit_request_records(
         _exit_request_out(db, r)
         for r in crud.list_exit_request_records(
             db, current_user.company_id, limit=limit, offset=offset,
-            visible_ids=crud.get_exit_request_visible_ids(db, current_user),
+            visible_ids=crud.get_exit_request_visible_ids(db, current_user), status=status,
         )
     ]
 
@@ -602,8 +635,13 @@ def create_employee(
         rate_currency = currencies.normalize_code(payload.rate_currency)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    is_freelancer_hire = ev.normalize_employment_type(payload.employment_type) == "Freelancer"
+    if payload.stipend_enabled and not is_freelancer_hire:
+        raise HTTPException(status_code=422, detail="A fixed stipend can only be set for Freelancer employees.")
+    if payload.stipend_enabled and not payload.stipend_monthly:
+        raise HTTPException(status_code=422, detail="Enter the monthly stipend amount, or turn the stipend off.")
     try:
-        employee = crud.create_employee(db, company.id, payload)
+        employee = crud.create_employee(db, company.id, payload, sync_keycloak=True, actor_id=current_user.id)
         employee.created_by = current_user.id
         form_config.save_custom_values(db, company.id, "employee", employee.id, custom_values)
         if employment_type == "Contract":
@@ -620,11 +658,20 @@ def create_employee(
                 db, company.id, employee, payload.rate_amount, payload.rate_unit or "hourly",
                 employee.date_of_joining, None, current_user.id, currency_code=rate_currency,
             )
+        if payload.stipend_enabled:
+            employee.freelancer_stipend_enabled = True
+            employee.freelancer_stipend_monthly = payload.stipend_monthly
+            if rate_currency and employee.contract_rate_currency is None:
+                employee.contract_rate_currency = rate_currency
         crud.create_audit_log(db, company.id, current_user.id, "create", "employee", employee.id)
         db.commit()
     except ev.EmployeeInputError as exc:
         db.rollback()
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except HTTPException:
+        # Keycloak refused/unreachable (502) or rejected the password (422): nothing is saved.
+        db.rollback()
+        raise
     except ValueError as exc:
         db.rollback()
         logger.warning(
@@ -1517,6 +1564,7 @@ def upload_employee_document(  # API-06: sync def -> threadpool (blocking file/D
 def delete_employee_document(
     employee_id: uuid.UUID,
     document_id: uuid.UUID,
+    reason: Annotated[str | None, Query(max_length=500)] = None,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(require_people_access_to_employee("edit")),
 ):
@@ -1533,8 +1581,9 @@ def delete_employee_document(
     record = crud.get_document_record(db, employee_id, document_id)
     if record is None:
         raise HTTPException(status_code=404, detail="Document not found")
-    crud.create_audit_log(db, company.id, current_user.id, "delete", "employee_document", document_id)
-    crud.delete_document_record(db, document_id)
+    crud.create_audit_log(db, company.id, current_user.id, "soft_delete", "employee_document", document_id,
+                          changes={"reason": reason})
+    crud.delete_document_record(db, document_id, reason)  # the stored file is kept
     db.commit()
 
 
@@ -1847,6 +1896,34 @@ def set_employee_rate(
                                              "effective_from": effective_from.isoformat()}},
     )
     crud.resync_draft_payroll_runs(db, current_user.company_id, employee.id, effective_from)
+    db.commit()
+    db.refresh(employee)
+    return crud.employee_rate_out(db, employee, True)
+
+
+@router.put("/{employee_id}/stipend", response_model=schemas.EmployeeRateOut)
+def set_employee_stipend(
+    employee_id: uuid.UUID,
+    payload: schemas.EmployeeStipendUpdate,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_permission_or_action("payroll_process", "payroll", "edit")),
+):
+    """Turns a Freelancer's optional fixed monthly stipend on / off (off = no stipend) and sets the amount.
+    Open payroll runs are recomputed; paid / locked runs are never touched."""
+    employee = _require_employee(db, employee_id, current_user.company_id)
+    if not crud.is_freelancer(employee):
+        raise HTTPException(status_code=409, detail="A fixed stipend is only for Freelancer employees.")
+    if payload.enabled and not payload.monthly_amount:
+        raise HTTPException(status_code=422, detail="Enter the monthly stipend amount, or turn the stipend off.")
+    before = {"enabled": bool(employee.freelancer_stipend_enabled),
+              "monthly_amount": float(employee.freelancer_stipend_monthly) if employee.freelancer_stipend_monthly is not None else None}
+    employee.freelancer_stipend_enabled = payload.enabled
+    employee.freelancer_stipend_monthly = payload.monthly_amount if payload.enabled else None
+    employee.updated_by = current_user.id
+    crud.create_audit_log(db, current_user.company_id, current_user.id, "update", "employee_stipend", employee.id,
+                          changes={"before": before, "after": {"enabled": payload.enabled,
+                                                               "monthly_amount": employee.freelancer_stipend_monthly and float(employee.freelancer_stipend_monthly)}})
+    crud.resync_draft_payroll_runs(db, current_user.company_id, employee.id, crud.company_today(db, current_user.company_id))
     db.commit()
     db.refresh(employee)
     return crud.employee_rate_out(db, employee, True)

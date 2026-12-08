@@ -31,7 +31,8 @@ import logging
 import uuid
 from pathlib import Path as Path_
 
-from fastapi import APIRouter, Depends, File, HTTPException, Path, Response, UploadFile
+from typing import Annotated
+from fastapi import APIRouter, Depends, File, HTTPException, Path, Query, Response, UploadFile
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
@@ -214,19 +215,16 @@ def update_template(template_id: uuid.UUID, payload: TemplateIn, db: Session = D
 
 
 @router.delete("/appointment-letter-templates/{template_id}", status_code=204)
-def delete_template(template_id: uuid.UUID, db: Session = Depends(get_db),
-                    current_user: models.User = Depends(require_hr_documents)):
+def delete_template(template_id: uuid.UUID, reason: Annotated[str | None, Query(max_length=500)] = None,
+                    db: Session = Depends(get_db), current_user: models.User = Depends(require_hr_documents)):
     row = _template_or_404(db, current_user, template_id)
-    images = [p for p in (row.seal_image_path, row.signature_image_path) if p]
     try:
-        al.delete_template(db, current_user.company_id, template_id)
+        al.delete_template(db, current_user.company_id, template_id, reason)
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    crud.create_audit_log(db, current_user.company_id, current_user.id, "delete", "appointment_letter_template",
-                          template_id)
-    db.commit()
-    for path in images:
-        delete_uploaded_file(path)
+    crud.create_audit_log(db, current_user.company_id, current_user.id, "soft_delete", "appointment_letter_template",
+                          template_id, changes={"reason": reason})
+    db.commit()  # seal / signature images are kept so the template can be restored
 
 
 @router.post("/appointment-letter-templates/{template_id}/activate", response_model=TemplateOut)

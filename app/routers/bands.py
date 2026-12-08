@@ -1,5 +1,6 @@
 import uuid
 
+from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -84,6 +85,7 @@ def update_band(
 @router.delete("/{band_id}", status_code=204)
 def delete_band(
     band_id: uuid.UUID,
+    reason: Annotated[str | None, Query(max_length=500)] = None,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(require_permission("org_structure_config")),
 ):
@@ -107,10 +109,11 @@ def delete_band(
                    "Re-map them or deactivate the band instead.",
         )
     try:
-        crud.delete_band(db, band)
+        crud.delete_band(db, band, reason)
     except ValueError as exc:
         db.rollback()
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
-    crud.create_audit_log(db, company.id, current_user.id, "delete", "band", band_id)
+    crud.create_audit_log(db, company.id, current_user.id, "soft_delete", "band", band_id,
+                          changes={"reason": reason})
     db.commit()

@@ -15,12 +15,13 @@ from __future__ import annotations
 import datetime
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException
+from typing import Annotated
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from .. import crud, form_config as fc, models
+from .. import crud, form_config as fc, models, soft_delete
 from ..database import get_db
 from ..deps import get_current_user, require_permission
 
@@ -326,8 +327,8 @@ def update_option(option_id: uuid.UUID, payload: OptionUpdate, db: Session = Dep
 
 
 @router.delete("/options/{option_id}")
-def delete_option(option_id: uuid.UUID, db: Session = Depends(get_db),
-                  current_user: models.User = Depends(_ADMIN)):
+def delete_option(option_id: uuid.UUID, reason: Annotated[str | None, Query(max_length=500)] = None,
+                  db: Session = Depends(get_db), current_user: models.User = Depends(_ADMIN)):
     """An admin-added option is deleted; a built-in one is hidden instead
     (records keep their stored value either way)."""
     _require_tables(db)
@@ -341,9 +342,10 @@ def delete_option(option_id: uuid.UUID, db: Session = Depends(get_db),
         row.updated_at = datetime.datetime.now(datetime.timezone.utc)
         result = {"deleted": False, "hidden": True}
     else:
-        db.delete(row)
+        soft_delete.mark_deleted(db, row, reason, current_user.id)  # trash + restore: /api/soft-delete/form-options
         result = {"deleted": True, "hidden": False}
-    _audit(db, current_user, "delete", "form_option", option_id, {"field": row.field_key, "label": row.label})
+    _audit(db, current_user, "soft_delete" if result["deleted"] else "update", "form_option", option_id,
+           {"field": row.field_key, "label": row.label, "reason": reason})
     db.commit()
     fc.invalidate(db)
     return result
@@ -447,17 +449,18 @@ def update_custom_field(field_id: uuid.UUID, payload: CustomFieldUpdate, db: Ses
 
 
 @router.delete("/custom-fields/{field_id}", status_code=204)
-def delete_custom_field(field_id: uuid.UUID, db: Session = Depends(get_db),
-                        current_user: models.User = Depends(_ADMIN)):
-    """Removes the field, its dropdown options and every saved value."""
+def delete_custom_field(field_id: uuid.UUID, reason: Annotated[str | None, Query(max_length=500)] = None,
+                        db: Session = Depends(get_db), current_user: models.User = Depends(_ADMIN)):
+    """Soft-deletes the field together with its dropdown options (same stamp, so a restore brings the
+    field back complete); saved values stay for a restore too."""
     _require_tables(db)
     cid = current_user.company_id
     d = _own_custom_field(db, cid, field_id)
-    for o in db.scalars(select(models.FormFieldOption).where(
-            models.FormFieldOption.company_id == cid, models.FormFieldOption.field_key == f"custom.{d.id}")):
-        db.delete(o)
-    _audit(db, current_user, "delete", "custom_field", d.id, {"form": d.form_key, "label": d.label})
-    db.delete(d)  # values go with it (ON DELETE CASCADE)
+    _audit(db, current_user, "soft_delete", "custom_field", d.id,
+           {"form": d.form_key, "label": d.label, "reason": reason})
+    soft_delete.mark_deleted(db, d, reason, current_user.id)
+    soft_delete.mark_children_deleted(db, db.scalars(select(models.FormFieldOption).where(
+        models.FormFieldOption.company_id == cid, models.FormFieldOption.field_key == f"custom.{d.id}")).all(), d)
     db.commit()
     fc.invalidate(db)
 

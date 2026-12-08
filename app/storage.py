@@ -87,8 +87,11 @@ def delete_uploaded_file(file_url: str) -> None:
     with no real file on disk) is not an error."""
     if not file_url.startswith("/media/"):
         return
-    path = uploads_root() / file_url.removeprefix("/media/")
+    rel_path = file_url.removeprefix("/media/")
+    path = uploads_root() / rel_path
     winlong_path(path).unlink(missing_ok=True)
+    from .thumbnails import delete_thumbnail  # its cached thumbnail, if any
+    delete_thumbnail(rel_path)
 
 
 def save_uploaded_file(
@@ -148,4 +151,8 @@ def save_uploaded_file(
                 )
             out.write(chunk)
     file_url = f"/media/{entity_type}/{entity_id}/{stored_name}"
+    # PERF s5: list images (photos, asset pictures, logos) get their small
+    # thumbnail now; anything else is thumbnailed lazily on first request.
+    from .thumbnails import create_for_upload
+    create_for_upload(file_url, entity_type)
     return file_url, size_bytes

@@ -197,6 +197,40 @@ def invalidate(db: Session) -> None:
     db.info.pop(_CACHE, None)
 
 
+def _seed_committed(db: Session, company_id: uuid.UUID, keys: list[str]) -> bool:
+    """Inserts the built-in defaults of [keys] for the company in a separate,
+    committed transaction (same tenant schema). Concurrency-safe: ON CONFLICT
+    DO NOTHING on ux_hcm_form_field_options_value (company, field, value).
+    Returns False -- and the caller falls back to seeding in its own session
+    as before -- when that isn't possible (no tenant on the session, the
+    company only exists in the caller's uncommitted transaction, ...)."""
+    from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+    from . import database
+
+    slug = database.get_session_tenant_slug(db)
+    if not slug:
+        return False
+    rows = [
+        {"id": uuid.uuid4(), "company_id": company_id, "field_key": key, "value": value, "label": label,
+         "sort_order": i, "is_active": True, "is_system": True}
+        for key in keys for i, (value, label) in enumerate(FIELDS[key].defaults)
+    ]
+    if not rows:
+        return False
+    seed_db = database.SessionLocal()
+    try:
+        database.set_session_tenant_slug(seed_db, slug)
+        seed_db.execute(pg_insert(models.FormFieldOption).values(rows).on_conflict_do_nothing())
+        seed_db.commit()
+        return True
+    except Exception:  # noqa: BLE001 - fall back to the in-session seed
+        seed_db.rollback()
+        return False
+    finally:
+        seed_db.close()
+
+
 def _rows(db: Session, company_id: uuid.UUID) -> dict[str, list[models.FormFieldOption]]:
     """Every option row of the company grouped by field key, seeding the
     built-in defaults for a field that has no rows at all yet."""
@@ -209,6 +243,15 @@ def _rows(db: Session, company_id: uuid.UUID) -> dict[str, list[models.FormField
             models.FormFieldOption.company_id == company_id)).all()
         for row in existing:
             grouped.setdefault(row.field_key, []).append(row)
+        missing = [k for k, fdef in FIELDS.items() if k not in grouped and fdef.defaults]
+        if missing and _seed_committed(db, company_id, missing):
+            # Seeded once, for good, in its own short transaction: read them
+            # back here. (Seeding inside this request's session made every
+            # GET re-insert them -- a GET never commits, so they rolled back.)
+            for row in db.scalars(select(models.FormFieldOption).where(
+                    models.FormFieldOption.company_id == company_id,
+                    models.FormFieldOption.field_key.in_(missing))).all():
+                grouped.setdefault(row.field_key, []).append(row)
         seeded = False
         for key, fdef in FIELDS.items():
             if key in grouped:

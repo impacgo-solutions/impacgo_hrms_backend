@@ -18,16 +18,21 @@ from __future__ import annotations
 import datetime
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import func, or_, select
+from sqlalchemy import tuple_ as sa_tuple
 from sqlalchemy.orm import Session
 
 from .. import attendance_rules, crud, leave_policy, models, notification_settings
 from ..database import get_db
-from ..deps import get_current_user, require_module_enabled, require_report
+from ..deps import MAX_LIST_LIMIT, get_current_user, plain_param, require_module_enabled, require_report
 
 router = APIRouter(prefix="/api", tags=["leave"], dependencies=[Depends(require_module_enabled("leave"))])
+
+# Leave Withdrawal report: rows on screen vs. rows in the CSV / PDF export.
+REPORT_SCREEN_ROW_LIMIT = 5000
+REPORT_EXPORT_ROW_LIMIT = 50000
 DOCTYPE = "leave_withdrawal"
 WITHDRAWABLE = ("pending", "l1_approved", "sent_back", "approved")
 
@@ -236,17 +241,55 @@ def _can_decide(db: Session, user: models.User, w: models.LeaveWithdrawal) -> bo
     return crud.can_decide_request_configurable(db, user, w.employee_id, DOCTYPE, w.id)
 
 
+def _prefetch(db: Session, rows: list[models.LeaveWithdrawal]) -> dict:
+    """Loads what _out reads per withdrawal for a whole list at once
+    (Performance & Scalability Guide s9 -- ~3.3 queries per row before):
+    the leaves (+ type), every leg of split leaves, the employees
+    (+ department) and all names shown. Returns {"groups": {group id: legs},
+    "names": {employee id: name}}; the rows themselves land in the session's
+    identity map, so _out's db.get calls cost no query."""
+    from sqlalchemy.orm import selectinload
+
+    leave_ids = {w.leave_request_id for w in rows}
+    leaves = db.scalars(select(models.LeaveRequest).options(selectinload(models.LeaveRequest.leave_type))
+                        .where(models.LeaveRequest.id.in_(leave_ids))).all() if leave_ids else []
+    gids = {lr.linked_leave_request_id for lr in leaves if lr.linked_leave_request_id is not None}
+    groups: dict = {}
+    if gids:
+        for lr in db.scalars(select(models.LeaveRequest).options(selectinload(models.LeaveRequest.leave_type))
+                             .where((models.LeaveRequest.linked_leave_request_id.in_(gids))
+                                    | (models.LeaveRequest.id.in_(gids)))
+                             .order_by(models.LeaveRequest.id)).all():
+            gid = lr.linked_leave_request_id if lr.linked_leave_request_id is not None else lr.id
+            groups.setdefault(gid, []).append(lr)
+    emp_ids = {w.employee_id for w in rows}
+    emps = db.scalars(select(models.Employee).options(selectinload(models.Employee.department))
+                      .where(models.Employee.id.in_(emp_ids))).all() if emp_ids else []
+    name_ids = emp_ids | {w.approver_id for w in rows if w.approver_id} \
+        | {e.reporting_manager_id for e in emps if e.reporting_manager_id}
+    # "keep_alive": strong references -- the session's identity map is weak,
+    # so without them _out's db.get calls would query again.
+    return {"groups": groups, "names": crud.employee_display_names_bulk(db, name_ids),
+            "keep_alive": [*leaves, *emps]}
+
+
 def _out(db: Session, w: models.LeaveWithdrawal, viewer: models.User | None = None,
-         names: dict | None = None) -> LeaveWithdrawalOut:
+         names: dict | None = None, prefetched: dict | None = None) -> LeaveWithdrawalOut:
     leave = db.get(models.LeaveRequest, w.leave_request_id)
     e = db.get(models.Employee, w.employee_id)
+    if prefetched is not None:
+        names = {**prefetched["names"], **(names or {})}
 
     def name(i):
         if i is None:
             return None
         return (names or {}).get(i) or crud.employee_display_name(db, i)
 
-    group = _group(db, leave) if leave else []
+    if leave is not None and prefetched is not None and leave.linked_leave_request_id is not None:
+        # Same legs, same order (by id) as _group().
+        group = prefetched["groups"].get(leave.linked_leave_request_id) or [leave]
+    else:
+        group = _group(db, leave) if leave else []
     return LeaveWithdrawalOut(
         id=w.id, employee_id=w.employee_id, employee_name=name(w.employee_id) or "—",
         employee_code=e.employee_code if e else None,
@@ -361,23 +404,57 @@ def list_leave_withdrawals(
     offset: int = 0,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
+    # Server-side slices (Performance & Scalability Guide s1/s2).
+    employee_id: uuid.UUID | None = None,
+    cursor: str | None = None,
+    response: Response = None,
+    # One withdrawal by id (a deep link to a row not loaded yet).
+    id: uuid.UUID | None = None,
 ):
-    """Withdrawals the caller may see. Plain defaults: the unified Approvals
-    inbox (routers/approval_inbox.py) calls this handler directly."""
+    """Withdrawals the caller may see, newest first. Plain defaults: the
+    unified Approvals inbox (routers/approval_inbox.py) calls this handler
+    directly. A full page carries the next page's keyset cursor in the
+    X-Next-Cursor header; no header = last page."""
     if status is not None and status not in ("pending", "approved", "rejected"):
         raise HTTPException(status_code=422, detail="status must be pending, approved or rejected")
     visible = None if leave_policy.is_leave_admin(db, current_user) \
         else crud.get_visible_employee_ids_for_requests(db, current_user, "leave_request")
-    q = (select(models.LeaveWithdrawal)
-         .where(models.LeaveWithdrawal.company_id == current_user.company_id)
-         .order_by(models.LeaveWithdrawal.requested_at.desc()))
+    LW = models.LeaveWithdrawal
+    q = (select(LW)
+         .where(LW.company_id == current_user.company_id)
+         .order_by(LW.requested_at.desc(), LW.id.desc()))
     if visible is not None:
-        q = q.where(models.LeaveWithdrawal.employee_id.in_(visible or [uuid.UUID(int=0)]))
+        q = q.where(LW.employee_id.in_(visible or [uuid.UUID(int=0)]))
+    if employee_id is not None:
+        # Only narrows the visibility filter above, never widens it.
+        q = q.where(LW.employee_id == employee_id)
+    if id is not None:
+        # Only narrows the visibility filter above, never widens it.
+        q = q.where(LW.id == id)
     if status:
-        q = q.where(models.LeaveWithdrawal.status == status)
-    rows = db.scalars(q.offset(offset).limit(limit)).all()
-    names = crud.employee_display_names_bulk(db, {r.employee_id for r in rows} | {r.approver_id for r in rows if r.approver_id})
-    return [_out(db, w, current_user, names) for w in rows]
+        q = q.where(LW.status == status)
+    if cursor:
+        try:
+            key, last_id = crud.decode_cursor(cursor)
+            last_at = datetime.datetime.fromisoformat(key)
+        except (crud.InvalidCursor, ValueError) as exc:
+            raise HTTPException(status_code=400, detail="Invalid pagination cursor") from exc
+        q = q.where(sa_tuple(LW.requested_at, LW.id) < sa_tuple(last_at, last_id))
+    # A limit from the query string is capped like every list endpoint
+    # (deps.MAX_LIST_LIMIT; it used to accept any value). limit=None can only
+    # come from a direct call -- the Approvals inbox passes it to get every
+    # row -- and keeps meaning "no limit".
+    if limit is not None:
+        limit = min(max(int(limit), 1), MAX_LIST_LIMIT)
+    offset = max(int(offset or 0), 0)
+    # Approvals inbox hook (crud.refine_list_query); a no-op otherwise.
+    rows = db.scalars(crud.refine_list_query(q.offset(offset).limit(limit), LW)).all()
+    if isinstance(response, Response) and limit is not None and rows and len(rows) == limit:
+        last = rows[-1]
+        response.headers["X-Next-Cursor"] = crud.encode_cursor(last.requested_at.isoformat(), last.id)
+        response.headers["Access-Control-Expose-Headers"] = "X-Next-Cursor"
+    pre = _prefetch(db, rows)
+    return [_out(db, w, current_user, prefetched=pre) for w in rows]
 
 
 @router.patch("/leave-withdrawals/{withdrawal_id}", response_model=LeaveWithdrawalOut)
@@ -431,6 +508,9 @@ def leave_withdrawal_report(
     employee_id: list[uuid.UUID] | None = Query(default=None),
     manager_id: list[uuid.UUID] | None = Query(default=None),
     leave_type_id: uuid.UUID | None = Query(default=None),
+    # Rows returned for the screen (newest first); the totals always cover
+    # every match. The CSV / PDF export asks for up to REPORT_EXPORT_ROW_LIMIT.
+    row_limit: int = Query(default=REPORT_SCREEN_ROW_LIMIT, ge=1, le=REPORT_EXPORT_ROW_LIMIT),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
     access: crud.ReportAccess = Depends(require_report("leave-withdrawals")),
@@ -438,6 +518,7 @@ def leave_withdrawal_report(
     """Reports & Analytics > Leave Withdrawals: every withdrawal request
     (the full history -- one leave can have several) whose leave dates or
     request date fall in the period, with filters."""
+    row_limit = plain_param(row_limit, REPORT_SCREEN_ROW_LIMIT)
     visible = crud.get_visible_employee_ids_for_requests(db, current_user, "leave_request")
     # Reports access (crud.report_access): never more than the caller's
     # report scope either.
@@ -446,7 +527,7 @@ def leave_withdrawal_report(
          .join(models.LeaveRequest, models.LeaveRequest.id == models.LeaveWithdrawal.leave_request_id)
          .join(models.Employee, models.Employee.id == models.LeaveWithdrawal.employee_id)
          .where(models.LeaveWithdrawal.company_id == current_user.company_id)
-         .order_by(models.LeaveWithdrawal.requested_at.desc()))
+         .order_by(models.LeaveWithdrawal.requested_at.desc(), models.LeaveWithdrawal.id))
     if visible is not None:
         q = q.where(models.LeaveWithdrawal.employee_id.in_(visible or [uuid.UUID(int=0)]))
     if from_date:
@@ -462,20 +543,50 @@ def leave_withdrawal_report(
                         models.Employee.dotted_line_manager_id.in_(manager_id)))
     if leave_type_id:
         q = q.where(models.LeaveRequest.leave_type_id == leave_type_id)
-    rows = db.execute(q.limit(5000)).all()
+    # Totals over EVERY matching withdrawal (one aggregate query) -- they
+    # used to be counted from the capped row list.
+    by_status = {
+        st: (n, restored)
+        for st, n, restored in db.execute(
+            q.with_only_columns(
+                models.LeaveWithdrawal.status, func.count(),
+                func.coalesce(func.sum(models.LeaveWithdrawal.restored_days), 0),
+            ).order_by(None).group_by(models.LeaveWithdrawal.status)
+        ).all()
+    }
+    rows = db.execute(q.limit(row_limit + 1)).all()
+    truncated = len(rows) > row_limit
+    rows = rows[:row_limit]
     names = crud.employee_display_names_bulk(db, {w.employee_id for w, _l, _e in rows}
                                              | {w.approver_id for w, _l, _e in rows if w.approver_id}
                                              | {e.reporting_manager_id for _w, _l, e in rows if e.reporting_manager_id})
-    out = [_out(db, w, None, names) for w, _l, _e in rows]
-    history: dict = {}
-    for x in out:
-        history.setdefault(str(x.leave_request_id), 0)
-        history[str(x.leave_request_id)] += 1
+    pre = _prefetch(db, [w for w, _l, _e in rows])
+    out = [_out(db, w, None, names, prefetched=pre) for w, _l, _e in rows]
+    # Attempts per leave within the same filters, counted in SQL so a leave
+    # whose older attempts fall past the row cap still shows the right number.
+    page_leave_ids = {w.leave_request_id for w, _l, _e in rows}
+    history = {
+        str(lid): n
+        for lid, n in db.execute(
+            q.where(models.LeaveWithdrawal.leave_request_id.in_(page_leave_ids or [uuid.UUID(int=0)]))
+            .with_only_columns(models.LeaveWithdrawal.leave_request_id, func.count())
+            .order_by(None).group_by(models.LeaveWithdrawal.leave_request_id)
+        ).all()
+    }
+
+    def _count(st: str) -> int:
+        return int(by_status.get(st, (0, 0))[0])
+
+    # Restored balance is only ever recorded on approved withdrawals (same
+    # figure the old per-row sum gave).
+    restored = sum(float(r) for _n, r in by_status.values())
     return {
-        "rows": [{**x.model_dump(mode="json"), "attempt_count": history[str(x.leave_request_id)]} for x in out],
-        "total": len(out),
-        "pending": sum(1 for x in out if x.status == "pending"),
-        "approved": sum(1 for x in out if x.status == "approved"),
-        "rejected": sum(1 for x in out if x.status == "rejected"),
-        "restored_days": round(sum(x.restored_days or 0 for x in out), 1),
+        "rows": [{**x.model_dump(mode="json"), "attempt_count": history.get(str(x.leave_request_id), 1)} for x in out],
+        "total": sum(int(n) for n, _r in by_status.values()),
+        "pending": _count("pending"),
+        "approved": _count("approved"),
+        "rejected": _count("rejected"),
+        "restored_days": round(restored, 1),
+        "truncated": truncated,
+        "row_limit": row_limit,
     }

@@ -320,10 +320,25 @@ def substitute_placeholders(
             return value
         return html.escape(str(value))
 
+    # A bare {{rows}} token sitting directly inside a <table> is not valid table content, so the HTML
+    # sanitiser (a real parser) would move it OUT of the table and the rows would print as loose text
+    # above it. Inside a table, swap each such token for an (allowed) empty <tr> marker first, then turn
+    # the marker back into the token once sanitising is done.
+    if verbatim_keys:
+        def mark(match: re.Match) -> str:
+            if match.group(1) not in verbatim_keys:
+                return match.group(0)
+            before = html_body[:match.start()]
+            depth = len(re.findall(r"<table\b", before, re.I)) - len(re.findall(r"</table\s*>", before, re.I))
+            return f'<tr data-vk="{match.group(1)}"></tr>' if depth > 0 else match.group(0)
+
+        html_body = PLACEHOLDER_RE.sub(mark, html_body)
+    cleaned = re.sub(r'<tr data-vk="([A-Za-z0-9_]+)"></tr>', r"{{\1}}", sanitize_template_html(html_body))
+
     # M-34: the admin-authored template is allowlist-sanitised BEFORE
     # substitution; substituted values are escaped (or trusted server HTML
     # for verbatim_keys).
-    return PLACEHOLDER_RE.sub(replace, sanitize_template_html(html_body))
+    return PLACEHOLDER_RE.sub(replace, cleaned)
 
 
 def render_template_html(

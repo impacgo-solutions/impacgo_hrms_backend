@@ -8,6 +8,8 @@ python-dotenv==1.0.1
 bcrypt==4.2.1
 PyJWT==2.10.1
 python-multipart==0.0.20
+# Keycloak admin API (app/keycloak_provision.py): users created here are created in Keycloak too.
+httpx==0.28.1
 reportlab==5.0.1
 pypdf==6.19.0
 playwright==1.63.0
@@ -17,3 +19,10 @@ nh3==0.3.7
 #   python -m playwright install chromium   (Linux: --with-deps). See README 'Backend setup'.
 # Authenticated encryption (Fernet) for per-tenant email secrets (app/tenant_email/encryption.py).
 cryptography>=43,<51
+# Image thumbnails for lists (app/thumbnails.py; also a reportlab dependency).
+Pillow==13.0.0
+# Excel (.xlsx) report exports, streamed with the write-only writer (app/report_export.py).
+openpyxl==3.1.5
+# Optional S3-compatible storage for report export files (app/export_storage.py;
+# EXPORT_STORAGE_BACKEND=s3). Not imported while the backend is "local".
+boto3==1.35.99

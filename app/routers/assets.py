@@ -2,14 +2,15 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
+from typing import Annotated
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from .. import crud, form_config, models, schemas
+from .. import crud, form_config, models, schemas, soft_delete
 from ..database import get_db
-from ..deps import DEFAULT_LIST_LIMIT, get_current_user, require_module_enabled, require_permission
+from ..deps import DEFAULT_LIST_LIMIT, ListPage, get_current_user, require_module_enabled, require_permission
 from ..storage import delete_uploaded_file, save_uploaded_file
 
 router = APIRouter(
@@ -117,15 +118,41 @@ def _to_out(asset, db, custom: dict | None = None, images: dict | None = None) -
     )
 
 
+def _set_next_cursor(response, rows: list, limit: int | None, cursor_of) -> None:
+    """Performance & Scalability Guide s2: a full page carries the next
+    page's keyset cursor in X-Next-Cursor (the body stays a plain list);
+    a short page means there is nothing more."""
+    if isinstance(response, Response) and limit is not None and rows and len(rows) == limit:
+        response.headers["X-Next-Cursor"] = cursor_of(rows[-1])
+        response.headers["Access-Control-Expose-Headers"] = "X-Next-Cursor"
+
+
+def _bad_cursor(exc: Exception) -> HTTPException:
+    return HTTPException(status_code=400, detail="Invalid pagination cursor")
+
+
 @router.get("/asset-inventory", response_model=list[schemas.AssetInventoryItemOut])
 def list_asset_inventory(
     limit: int | None = Query(default=DEFAULT_LIST_LIMIT, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
+    status: str | None = None,
+    q: str | None = None,
+    cursor: str | None = None,
+    response: Response = None,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
+    """`status` (stored key) and `q` (tag / name / model / serial / type)
+    narrow the list server-side; `cursor` pages it by keyset (see
+    _set_next_cursor)."""
     company = db.get(models.Company, current_user.company_id)
-    assets = crud.list_asset_inventory(db, company.id, limit=limit, offset=offset)
+    try:
+        assets = crud.list_asset_inventory(
+            db, company.id, limit=limit, offset=offset, status=status, search=q, cursor=cursor,
+        )
+    except crud.InvalidCursor as exc:
+        raise _bad_cursor(exc) from exc
+    _set_next_cursor(response, assets, limit, lambda a: crud.encode_cursor(a.asset_tag, a.id))
     custom = form_config.load_custom_values(db, company.id, "asset", [a.id for a in assets])
     images = _load_images(db, [a.id for a in assets])
     return [_to_out(a, db, custom, images) for a in assets]
@@ -196,19 +223,19 @@ def upload_asset_images(  # sync def -> threadpool (blocking file/DB I/O)
 def delete_asset_image(
     item_id: uuid.UUID,
     image_id: uuid.UUID,
+    reason: Annotated[str | None, Query(max_length=500)] = None,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(require_permission("asset_management")),
 ):
     asset = _asset_or_404(db, current_user, item_id)
     img = db.get(models.AssetImage, image_id)
-    if img is None or img.asset_id != asset.id:
+    if img is None or img.asset_id != asset.id or img.deleted_at is not None:
         raise HTTPException(status_code=404, detail="Image not found")
-    file_url = img.file_url
-    db.delete(img)
-    crud.create_audit_log(db, asset.company_id, current_user.id, "update", "asset_inventory_item", asset.id,
-                          changes={"image_removed": img.file_name})
+    # Soft delete: the row is hidden (trash + restore at /api/soft-delete/asset-images); the stored file is kept.
+    soft_delete.mark_deleted(db, img, reason, current_user.id)
+    crud.create_audit_log(db, asset.company_id, current_user.id, "soft_delete", "asset_image", img.id,
+                          changes={"asset_id": str(asset.id), "image_removed": img.file_name, "reason": reason})
     db.commit()
-    delete_uploaded_file(file_url)
     return _to_out(asset, db, form_config.load_custom_values(db, asset.company_id, "asset", [asset.id]))
 
 
@@ -391,6 +418,7 @@ def update_asset_inventory_status(
 @router.delete("/asset-inventory/{item_id}", status_code=204)
 def delete_asset_inventory_item(
     item_id: uuid.UUID,
+    reason: Annotated[str | None, Query(max_length=500)] = None,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(require_permission("asset_management")),
 ):
@@ -398,20 +426,14 @@ def delete_asset_inventory_item(
     asset = crud.get_asset_inventory_item(db, company.id, item_id)
     if asset is None:
         raise HTTPException(status_code=404, detail="Asset not found")
-    crud.create_audit_log(db, company.id, current_user.id, "delete", "asset_inventory_item", item_id)
-    image_urls = list(db.scalars(select(models.AssetImage.file_url).where(models.AssetImage.asset_id == item_id)))
-    crud.delete_asset_inventory_item(db, item_id)  # image rows go with it (ON DELETE CASCADE)
-    form_config.delete_custom_values_for(db, company.id, item_id)
     try:
-        db.commit()
-    except IntegrityError as exc:
+        crud.delete_asset_inventory_item(db, item_id, reason)  # images / custom values stay for a restore
+    except ValueError as exc:
         db.rollback()
-        raise HTTPException(
-            status_code=409,
-            detail="This asset has assignment history and cannot be deleted.",
-        ) from exc
-    for url in image_urls:
-        delete_uploaded_file(url)
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    crud.create_audit_log(db, company.id, current_user.id, "soft_delete", "asset_inventory_item", item_id,
+                          changes={"reason": reason})
+    db.commit()
 
 
 def _assignment_out(a: models.AssetAssignment) -> schemas.AssetAssignmentOut:
@@ -425,6 +447,8 @@ def _assignment_out(a: models.AssetAssignment) -> schemas.AssetAssignmentOut:
         returned_on=a.returned_on,
         return_condition=a.return_condition,
         return_notes=a.return_notes,
+        asset_name=a.asset.asset_name,
+        asset_model=a.asset.model,
     )
 
 
@@ -432,14 +456,33 @@ def _assignment_out(a: models.AssetAssignment) -> schemas.AssetAssignmentOut:
 def list_asset_assignments(
     limit: int | None = Query(default=DEFAULT_LIST_LIMIT, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
+    active: bool = False,
+    returned: bool = False,
+    employee_id: uuid.UUID | None = None,
+    cursor: str | None = None,
+    # Optional server-side search / filter: q = employee name or code, asset
+    # tag or name; status = 'active' | 'returned'. Plain defaults (not Query())
+    # so the handler stays callable as a function.
+    q: str | None = None,
+    status: str | None = None,
+    response: Response = None,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
+    """`active` = not yet returned, `returned` = the returns log (ordered by
+    return date), `employee_id` = one employee's; `cursor` pages by keyset
+    (see _set_next_cursor). Visibility is unchanged: the caller's company."""
     company = db.get(models.Company, current_user.company_id)
-    return [
-        _assignment_out(a)
-        for a in crud.list_asset_assignments(db, company.id, limit=limit, offset=offset)
-    ]
+    try:
+        rows = crud.list_asset_assignments(
+            db, company.id, limit=limit, offset=offset, active=active, returned=returned,
+            employee_id=employee_id, cursor=cursor, search=q, status=status,
+        )
+    except crud.InvalidCursor as exc:
+        raise _bad_cursor(exc) from exc
+    _set_next_cursor(response, rows, limit, lambda a: crud.encode_cursor(
+        (a.returned_on if returned else a.assigned_on).isoformat(), a.id))
+    return [_assignment_out(a) for a in rows]
 
 
 @router.post(
@@ -543,13 +586,29 @@ def _asset_request_out(
 def list_asset_requests(
     limit: int | None = Query(default=DEFAULT_LIST_LIMIT, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
+    open_only: bool = False,
+    history: bool = False,
+    cursor: str | None = None,
+    response: Response = None,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
+    """Also called directly by routers/approval_inbox.py (limit=None, the
+    plain defaults for the rest). `open_only` = pending, `history` = the
+    rest; `cursor` pages by keyset on id (see _set_next_cursor)."""
     company = db.get(models.Company, current_user.company_id)
-    rows = crud.list_asset_requests(db, company.id, limit=limit, offset=offset)
+    try:
+        rows = crud.list_asset_requests(
+            db, company.id, limit=limit, offset=offset, open_only=open_only, history=history, cursor=cursor,
+        )
+    except crud.InvalidCursor as exc:
+        raise _bad_cursor(exc) from exc
+    _set_next_cursor(response, rows, limit, lambda r: crud.encode_cursor("", r.id))
     approver_ids = {r.approver_id for r in rows if r.approver_id}
     names = crud.employee_display_names_bulk(db, approver_ids)
+    from .. import travel_expense as te
+
+    _keep = te.preload_employees(db, {r.employee_id for r in rows})  # noqa: F841 -- keeps them in the session
     return [_asset_request_out(db, r, names=names) for r in rows]
 
 
@@ -656,13 +715,32 @@ def update_asset_request(
 )
 def list_asset_recovery_deductions(
     employee_id: uuid.UUID | None = Query(default=None),
+    page: ListPage = Depends(),
+    open_only: bool = False,
+    history: bool = False,
+    cursor: str | None = None,
+    q: str | None = None,  # employee name/code or asset tag/name
+    status: str | None = None,  # pending | approved | rejected
+    response: Response = None,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
     """Assets > Asset Recovery Deduction audit trail -- every request
     regardless of status, each showing whether/when it was actually
-    applied to a payslip (Payroll Settings > Deductions Configuration)."""
-    return crud.list_asset_recovery_deductions(db, current_user.company_id, employee_id)
+    applied to a payslip (Payroll Settings > Deductions Configuration).
+    `open_only` = pending, `history` = decided; `cursor` pages by keyset
+    (see _set_next_cursor)."""
+    page = ListPage.of(page)
+    try:
+        rows = crud.list_asset_recovery_deductions(
+            db, current_user.company_id, employee_id, limit=page.limit, offset=page.offset,
+            open_only=open_only, history=history, cursor=cursor, search=q, status=status,
+        )
+    except crud.InvalidCursor as exc:
+        raise _bad_cursor(exc) from exc
+    _set_next_cursor(response, rows, page.limit, lambda d: crud.asset_recovery_deduction_cursor(
+        db.get(models.AssetRecoveryDeduction, d["id"])))
+    return rows
 
 
 @router.post(

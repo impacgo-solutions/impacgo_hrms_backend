@@ -59,6 +59,48 @@ class LeaveFixTests(base.LeaveWithdrawalTests):
             d += D
         self.skipTest("no working day found")
 
+    # ── Leave screen slices + keyset cursor (Perf Guide s1/s2) ─────────
+
+    def test_list_slices_and_cursor_paging(self):
+        from fastapi import Response
+
+        d1 = self.working_day(DAY)
+        d2 = self.working_day(d1 + D)
+        d3 = self.working_day(d2 + D)
+        made = [self.apply(d).id for d in (d1, d2, d3)]
+
+        def page(cursor=None):
+            resp = Response()
+            rows = leave_api.list_leave_requests(
+                db=self.db, current_user=self.user, status=None, limit=1, offset=0,
+                employee_id=self.emp.id, open_only=True, ends_on_or_after=d1,
+                cursor=cursor, response=resp)
+            return rows, resp.headers.get("x-next-cursor")
+
+        seen, cursor = [], None
+        for _ in range(20):
+            rows, cursor = page(cursor)
+            seen += [r.id for r in rows]
+            if cursor is None:
+                break
+        ours = [i for i in seen if i in made]
+        self.assertEqual(ours, list(reversed(made)))  # newest from_date first, no repeats
+        self.assertEqual(len(seen), len(set(seen)))
+        # Open requests never appear in the history slice.
+        hist = leave_api.list_leave_requests(
+            db=self.db, current_user=self.user, status=None, limit=500, offset=0,
+            employee_id=self.emp.id, history=True)
+        self.assertFalse({r.id for r in hist} & set(made))
+        # Deep-link lookup by id: exactly that request; other filters still apply.
+        one = leave_api.list_leave_requests(db=self.db, current_user=self.user, status=None, limit=1,
+                                            offset=0, id=made[0])
+        self.assertEqual([r.id for r in one], [made[0]])
+        self.assertEqual(leave_api.list_leave_requests(db=self.db, current_user=self.user, status=None,
+                                                       limit=1, offset=0, id=made[0], history=True), [])
+        with self.assertRaises(HTTPException) as ctx:
+            page("not-a-cursor")
+        self.assertEqual(ctx.exception.status_code, 400)
+
     # ── balance / overflow ─────────────────────────────────────────────
 
     def test_overflow_with_the_same_type_is_refused(self):
@@ -254,8 +296,11 @@ class LeaveFixTests(base.LeaveWithdrawalTests):
         out = attendance_api.update_holiday(h.id, schemas.HolidayUpdate(name="QA Renamed", is_optional=True),
                                             db=self.db, current_user=owner)
         self.assertEqual((out.name, out.is_optional), ("QA Renamed", True))
-        attendance_api.delete_holiday(h.id, db=self.db, current_user=owner)
-        self.assertIsNone(self.db.get(models.Holiday, h.id))
+        hid = h.id
+        attendance_api.delete_holiday(hid, db=self.db, current_user=owner)
+        # soft delete: a fresh load (as the next request does) no longer finds it
+        self.db.expunge_all()
+        self.assertIsNone(self.db.get(models.Holiday, hid))
 
 
 # The inherited LeaveWithdrawalTests cases already run in their own module.

@@ -279,13 +279,14 @@ class FormConfigPerfRecruitLearningAssetsTests(unittest.TestCase):
         created = self.custom_suite(
             "asset", lambda c: self.asset_create("Laptop", "available", c), self.asset_list, lambda r: r["id"],
             required_enforced=False)
-        # status PATCH response keeps the values; delete removes them
+        # status PATCH response keeps the values; soft delete keeps them too (restorable)
         out = assets_api.update_asset_inventory_status(
             created["id"], schemas.AssetInventoryItemStatusUpdate(status="Assigned"),
             db=self.db, current_user=self.admin)
         self.assertEqual(out.custom_fields["budget"], "12.5")
         assets_api.delete_asset_inventory_item(created["id"], db=self.db, current_user=self.admin)
-        self.assertEqual(fc.load_custom_values(self.db, self.company_id, "asset", [created["id"]]), {})
+        kept = fc.load_custom_values(self.db, self.company_id, "asset", [created["id"]])
+        self.assertEqual([v["budget"] for v in kept.values()], ["12.5"])
 
     # ── candidate ──
     def ctx(self):
@@ -342,6 +343,78 @@ class FormConfigPerfRecruitLearningAssetsTests(unittest.TestCase):
         rw.update_candidate(self.ctx(), c, {"custom_fields": {"shoe_size": ""}})
         self.assertNotIn("shoe_size", rw.candidate_out(self.ctx(), c, detail=True)["custom_fields"])
         self.assertEqual(self.code(rw.update_candidate, self.ctx(), c, {"custom_fields": {"shoe_size": "abc"}}), 422)
+
+    # ── keyset paging of the perf / learning lists (Perf Guide s2) ──
+    def walk(self, fn, limit=2, **extra):
+        """Follows X-Next-Cursor until the last page; returns every id seen."""
+        from fastapi import Response
+        ids, cursor = [], None
+        for _ in range(10_000):
+            resp = Response()
+            page = fn(db=self.db, current_user=self.admin, limit=limit, offset=0,
+                      cursor=cursor, response=resp, **extra)
+            ids += [str(r.id) for r in page]
+            cursor = resp.headers.get("X-Next-Cursor")
+            if cursor:
+                self.assertEqual(resp.headers.get("Access-Control-Expose-Headers"), "X-Next-Cursor")
+                self.assertEqual(len(page), limit)
+            else:
+                return ids
+        self.fail("cursor never ended")
+
+    def test_perf_learning_cursor_paging(self):
+        emp_id = self.owner.employee_id
+        for i in range(3):
+            self.goal_create("Company")
+            crud.create_recognition(self.db, emp_id, f"Badge {i}", None, datetime.date(2026, 1, 1 + (i % 2)))
+            crud.create_training_session(self.db, self.company_id, f"Sess {i}",
+                                         datetime.date(2026, 2, 1 + (i % 2)), None, False, 0)
+            crud.create_certification(self.db, emp_id, f"Cert {i}", None, None,
+                                      None if i == 0 else datetime.date(2027, 1, 1))
+            crud.upsert_skill_rating(self.db, emp_id, f"Skill {uuid.uuid4().hex[:6]}", "Advanced")
+        self.db.flush()
+        for fn, extra in [
+            (perf_api.list_okrs, {}),
+            (perf_api.list_recognitions, {}),
+            (perf_api.list_skill_ratings, {}),
+            (perf_api.list_skill_ratings, {"employee_id": [emp_id]}),
+            (learning_api.list_certifications, {}),
+            (learning_api.list_training_sessions, {}),
+        ]:
+            full = [str(r.id) for r in fn(db=self.db, current_user=self.admin, limit=500, offset=0, **extra)]
+            if len(full) >= 500:
+                continue  # too big to compare with one unpaged call
+            self.assertEqual(self.walk(fn, **extra), full, fn.__name__)
+        # Training Calendar: upcoming (>= today, ascending) + past (< today,
+        # newest first) -- both keyset-paged, together exactly every session.
+        today = datetime.date(2026, 2, 2)
+        for i in range(3):  # ties on the pivot day and the day before
+            crud.create_training_session(self.db, self.company_id, f"Tie {i}",
+                                         datetime.date(2026, 2, 1 + (i % 2)), None, False, 0)
+        self.db.flush()
+        sess = learning_api.list_training_sessions
+        up = self.walk(sess, when="upcoming", today=today)
+        past = self.walk(sess, when="past", today=today)
+        by_id = {str(r.id): r for r in sess(db=self.db, current_user=self.admin, limit=500, offset=0)}
+        if len(by_id) < 500:
+            self.assertEqual(sorted(up + past), sorted(by_id))
+        self.assertTrue(all(by_id[i].session_date >= today for i in up if i in by_id))
+        self.assertTrue(all(by_id[i].session_date < today for i in past if i in by_id))
+        up_keys = [(by_id[i].session_date, by_id[i].id) for i in up if i in by_id]
+        past_keys = [(by_id[i].session_date, by_id[i].id) for i in past if i in by_id]
+        self.assertEqual(up_keys, sorted(up_keys))
+        self.assertEqual(past_keys, sorted(past_keys, reverse=True))
+        mine = perf_api.list_skill_ratings(db=self.db, current_user=self.admin, limit=500, offset=0,
+                                           employee_id=[emp_id])
+        self.assertGreaterEqual(len(mine), 3)
+        self.assertTrue(all(r.employee_id == emp_id for r in mine))
+        none = perf_api.list_skill_ratings(db=self.db, current_user=self.admin, limit=500, offset=0,
+                                           employee_id=[uuid.uuid4()])
+        self.assertEqual(none, [])
+        self.assertEqual(self.code(perf_api.list_recognitions, db=self.db, current_user=self.admin,
+                                   limit=5, offset=0, cursor="not-a-cursor"), 400)
+        self.assertEqual(self.code(learning_api.list_certifications, db=self.db, current_user=self.admin,
+                                   limit=5, offset=0, cursor=crud.encode_cursor("nope", uuid.uuid4())), 400)
 
 
 if __name__ == "__main__":

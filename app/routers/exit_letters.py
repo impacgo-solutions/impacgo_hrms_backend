@@ -30,13 +30,14 @@ import logging
 import uuid
 from pathlib import Path as Path_
 
-from fastapi import APIRouter, Depends, File, HTTPException, Path, Response, UploadFile
-from sqlalchemy import select
+from typing import Annotated
+from fastapi import APIRouter, Depends, File, HTTPException, Path, Query, Response, UploadFile
+from sqlalchemy import select, tuple_
 from sqlalchemy.orm import Session
 
 from .. import crud, exit_letter_html_renderer as renderer, models, schemas
 from ..database import get_db
-from ..deps import HR_DOCUMENT_COLUMNS, get_current_user, has_column_access, require_hr_documents
+from ..deps import HR_DOCUMENT_COLUMNS, ListPage, get_current_user, has_column_access, require_hr_documents
 from ..storage import delete_uploaded_file, save_uploaded_file
 
 router = APIRouter(prefix="/api", tags=["exit-letters"])
@@ -233,15 +234,16 @@ def update_exit_letter_template(
 def delete_exit_letter_template(
     template_id: uuid.UUID,
     letter_type: str = _TYPE,
+    reason: Annotated[str | None, Query(max_length=500)] = None,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(require_hr_documents),
 ):
     try:
-        crud.delete_exit_letter_template(db, current_user.company_id, letter_type, template_id)
+        crud.delete_exit_letter_template(db, current_user.company_id, letter_type, template_id, reason)
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    crud.create_audit_log(db, current_user.company_id, current_user.id, "delete",
-                          f"{letter_type}_letter_template", template_id)
+    crud.create_audit_log(db, current_user.company_id, current_user.id, "soft_delete",
+                          f"{letter_type}_letter_template", template_id, changes={"reason": reason})
     db.commit()
 
 
@@ -402,15 +404,50 @@ def preview_exit_letter_template(
 
 @router.get("/exit-letters/exit-requests", response_model=list[schemas.ExitLetterRequestOut])
 def list_exit_letter_requests(
+    page: ListPage = Depends(),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(require_hr_documents),
+    # employee_id: one employee's exits (Employee Profile's letters card --
+    # a handful of rows). cursor: keyset paging, newest resignation first; a
+    # full page carries the next cursor in X-Next-Cursor (none = last page).
+    # The caller's document visibility is applied in the query (so a page,
+    # or limit=1, is never short of a visible row) and again per row below.
+    # eligible_for: only exits eligible for that letter type -- exactly
+    # crud.exit_letter_eligibility, in SQL (crud.exit_letter_eligible_clause);
+    # with limit=1 it is the newest eligible exit, in one request.
+    employee_id: uuid.UUID | None = None,
+    cursor: str | None = None,
+    eligible_for: str | None = None,
+    response: Response = None,
 ):
-    rows = db.scalars(
+    page = ListPage.of(page)
+    q = (
         select(models.ExitRequestModel)
         .join(models.Employee, models.Employee.id == models.ExitRequestModel.employee_id)
         .where(models.Employee.company_id == current_user.company_id)
-        .order_by(models.ExitRequestModel.resignation_date.desc())
-    ).all()
+        .order_by(models.ExitRequestModel.resignation_date.desc(), models.ExitRequestModel.id.desc())
+    )
+    visible_ids = crud.get_visible_employee_ids_for_docs(db, current_user)
+    if visible_ids is not None:
+        q = q.where(models.ExitRequestModel.employee_id.in_(list(visible_ids) or [uuid.UUID(int=0)]))
+    if employee_id is not None:
+        q = q.where(models.ExitRequestModel.employee_id == employee_id)
+    if eligible_for is not None:
+        if eligible_for not in crud.EXIT_LETTER_TYPES:
+            raise HTTPException(status_code=422,
+                                detail=f"eligible_for must be one of: {', '.join(crud.EXIT_LETTER_TYPES)}")
+        q = q.where(crud.exit_letter_eligible_clause(db, current_user.company_id, eligible_for))
+    if cursor:
+        try:
+            last_date, last_id = crud.decode_date_cursor(cursor)
+        except crud.InvalidCursor as exc:
+            raise HTTPException(status_code=400, detail="Invalid pagination cursor") from exc
+        q = q.where(tuple_(models.ExitRequestModel.resignation_date, models.ExitRequestModel.id)
+                    < tuple_(last_date, last_id))
+    rows = db.scalars(page.apply(q)).all()
+    if isinstance(response, Response) and rows and len(rows) == page.limit:
+        response.headers["X-Next-Cursor"] = crud.encode_cursor(rows[-1].resignation_date.isoformat(), rows[-1].id)
+        response.headers["Access-Control-Expose-Headers"] = "X-Next-Cursor"
     out = []
     for r in rows:
         detail = crud.get_exit_letter_detail(db, current_user.company_id, r.id)

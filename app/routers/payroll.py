@@ -2,12 +2,13 @@ import calendar
 import uuid
 from datetime import date, datetime, timezone
 
+from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy.orm import Session
 
-from .. import crud, form_config, models, payroll_period, schemas
+from .. import crud, form_config, models, payroll_period, payroll_workspace, schemas, schemas_payroll
 from ..database import get_db
-from ..deps import DEFAULT_LIST_LIMIT, get_current_user, get_payroll_scope, require_module_enabled, require_permission_or_action
+from ..deps import DEFAULT_LIST_LIMIT, ListPage, get_current_user, get_payroll_scope, require_module_enabled, require_permission_or_action
 from ..payslip_pdf import render_payslip_pdf
 from ..payslip_html_renderer import (
     build_payslip_placeholders,
@@ -349,10 +350,13 @@ def list_salary_components(
 def _components_out(db: Session, company_id: uuid.UUID, components) -> list[schemas.SalaryComponentOut]:
     """Components with their custom-field values, bulk-loaded (one query)."""
     custom = form_config.load_custom_values(db, company_id, "salary_component", [c.id for c in components])
+    usage = crud.salary_component_usage(db, [c.id for c in components])
     out = []
     for c in components:
         row = schemas.SalaryComponentOut.model_validate(c)
         row.custom_fields = custom.get(c.id, {})
+        row.used_in_structures, row.used_in_payslips = usage.get(c.id, (0, 0))
+        row.is_system = crud.is_system_salary_component(c)
         out.append(row)
     return out
 
@@ -419,7 +423,11 @@ def update_salary_component(
             current=existing.calc_type)
     custom = form_config.validate_custom_values(
         db, company.id, "salary_component", custom_in, partial=True) if custom_in is not None else {}
-    component = crud.update_salary_component(db, component_id, **updates)
+    try:
+        component = crud.update_salary_component(db, component_id, **updates)
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     if component is None:
         raise HTTPException(status_code=404, detail="Salary component not found")
     form_config.save_custom_values(db, company.id, "salary_component", component.id, custom)
@@ -432,8 +440,28 @@ def update_salary_component(
     return _components_out(db, company.id, [component])[0]
 
 
+@router.delete("/payroll/salary-components/{component_id}", status_code=204)
+def delete_salary_component(
+    component_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(_require_payroll_edit),
+):
+    """Delete a component nothing uses. One that structures or payslips use
+    can only be switched off (inactive); payroll's own components never go."""
+    try:
+        crud.delete_salary_component(db, current_user.company_id, component_id)
+        crud.create_audit_log(db, current_user.company_id, current_user.id, "delete", "salary_component", component_id)
+        db.commit()
+    except LookupError as exc:
+        db.rollback()
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
 def _salary_structure_out(
-    db: Session, structure: models.SalaryStructure
+    db: Session, structure: models.SalaryStructure, employee_count: int = 0,
 ) -> schemas.SalaryStructureListItemOut:
     department = db.get(models.Department, structure.department_id) if structure.department_id else None
     designation = db.get(models.Designation, structure.designation_id) if structure.designation_id else None
@@ -462,17 +490,23 @@ def _salary_structure_out(
         branch_id=structure.branch_id,
         branch_name=branch.name if branch else None,
         grade=structure.grade,
+        employee_count=employee_count,
     )
 
 
 @router.get("/payroll/salary-structures", response_model=list[schemas.SalaryStructureListItemOut])
 def list_salary_structures(
+    q: str | None = Query(default=None, max_length=120),
+    is_active: bool | None = Query(default=None),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(_require_payroll_view),
 ):
+    """Payroll redesign: employee_count = active employees whose current
+    (else upcoming) salary uses the structure."""
     company = db.get(models.Company, current_user.company_id)
-    structures = crud.list_salary_structures(db, company.id)
-    return [_salary_structure_out(db, s) for s in structures]
+    structures = crud.list_salary_structures(db, company.id, search=q, is_active=is_active)
+    counts = payroll_workspace.structure_employee_counts(db, company.id, crud.company_today(db, company.id))
+    return [_salary_structure_out(db, s, counts.get(s.id, 0)) for s in structures]
 
 
 @router.post(
@@ -485,18 +519,36 @@ def create_salary_structure(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(_require_payroll_edit),
 ):
+    """Payroll redesign: copy_from = "create from existing structure" (its
+    lines, and its tags unless given); suggested_for = the department /
+    designation / branch / grade it is Recommended for."""
     company = db.get(models.Company, current_user.company_id)
+    lines = [line.model_dump() for line in payload.lines]
+    tags = {"department_id": payload.department_id, "designation_id": payload.designation_id,
+            "branch_id": payload.branch_id, "grade": payload.grade}
+    if payload.copy_from is not None:
+        source = db.get(models.SalaryStructure, payload.copy_from)
+        if source is None or source.company_id != company.id or source.deleted_at is not None:
+            raise HTTPException(status_code=404, detail="Structure to copy from not found")
+        if not lines:
+            lines = [{"component_id": l.component_id, "amount": float(l.amount) if l.amount is not None else None,
+                      "percent_of": l.percent_of, "percent": float(l.percent) if l.percent is not None else None}
+                     for l in source.lines]
+        if not any(tags.values()) and payload.suggested_for is None:
+            tags = {"department_id": source.department_id, "designation_id": source.designation_id,
+                    "branch_id": source.branch_id, "grade": source.grade}
+    if payload.suggested_for is not None:
+        tags = payload.suggested_for.model_dump()
     try:
         structure = crud.create_salary_structure(
             db, company.id, payload.name, payload.effective_from or crud.company_today(db, company.id),
-            [line.model_dump() for line in payload.lines],
-            department_id=payload.department_id, designation_id=payload.designation_id,
-            branch_id=payload.branch_id, grade=payload.grade,
+            lines, **tags,
         )
     except ValueError as exc:
         db.rollback()
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    crud.create_audit_log(db, company.id, current_user.id, "create", "salary_structure", structure.id)
+    crud.create_audit_log(db, company.id, current_user.id, "create", "salary_structure", structure.id,
+                          changes={"copy_from": str(payload.copy_from)} if payload.copy_from else None)
     db.commit()
     db.refresh(structure)
     return _salary_structure_out(db, structure)
@@ -534,18 +586,20 @@ def update_salary_structure(
 @router.delete("/payroll/salary-structures/{structure_id}", status_code=204)
 def delete_salary_structure(
     structure_id: uuid.UUID,
+    reason: Annotated[str | None, Query(max_length=500)] = None,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(_require_payroll_edit),
 ):
     company = db.get(models.Company, current_user.company_id)
     try:
-        deleted = crud.delete_salary_structure(db, structure_id)
+        deleted = crud.delete_salary_structure(db, structure_id, reason)
     except ValueError as exc:
         db.rollback()
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     if not deleted:
         raise HTTPException(status_code=404, detail="Salary structure not found")
-    crud.create_audit_log(db, company.id, current_user.id, "delete", "salary_structure", structure_id)
+    crud.create_audit_log(db, company.id, current_user.id, "soft_delete", "salary_structure", structure_id,
+                          changes={"reason": reason})
     db.commit()
     return Response(status_code=204)
 
@@ -647,16 +701,17 @@ def create_salary_structure_assignment(
 @router.delete("/payroll/salary-structure-assignments/{assignment_id}", status_code=204)
 def delete_salary_structure_assignment(
     assignment_id: uuid.UUID,
+    reason: Annotated[str | None, Query(max_length=500)] = None,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(_require_payroll_edit),
 ):
     company = db.get(models.Company, current_user.company_id)
     assignment = _get_owned_assignment(db, company.id, assignment_id)
     employee_id, from_date = assignment.employee_id, assignment.from_date
-    crud.delete_salary_structure_assignment(db, assignment_id)
+    crud.delete_salary_structure_assignment(db, assignment_id, reason)
     crud.create_audit_log(
-        db, company.id, current_user.id, "delete", "salary_structure_assignment", assignment_id,
-        changes={"employee_id": str(employee_id), "from_date": from_date.isoformat()},
+        db, company.id, current_user.id, "soft_delete", "salary_structure_assignment", assignment_id,
+        changes={"employee_id": str(employee_id), "from_date": from_date.isoformat(), "reason": reason},
     )
     # M-32: open generated runs from that date on are recomputed at once
     # (locked periods are untouched -- see payroll_period).
@@ -837,17 +892,18 @@ def set_salary_structure_assignment_override(
 def delete_salary_structure_assignment_override(
     assignment_id: uuid.UUID,
     component_id: uuid.UUID,
+    reason: Annotated[str | None, Query(max_length=500)] = None,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(_require_payroll_edit),
 ):
     company = db.get(models.Company, current_user.company_id)
     assignment = _get_owned_assignment(db, company.id, assignment_id)
-    deleted = crud.delete_assignment_override(db, assignment_id, component_id)
+    deleted = crud.delete_assignment_override(db, assignment_id, component_id, reason)
     if not deleted:
         raise HTTPException(status_code=404, detail="Override not found")
     crud.create_audit_log(
-        db, company.id, current_user.id, "delete", "salary_structure_assignment_override",
-        assignment_id, changes={"component_id": str(component_id)},
+        db, company.id, current_user.id, "soft_delete", "salary_structure_assignment_override",
+        assignment_id, changes={"component_id": str(component_id), "reason": reason},
     )
     # Keep "My Payslips" connected -- see create_salary_structure_assignment.
     crud.resync_draft_payroll_runs(db, company.id, assignment.employee_id, assignment.from_date)
@@ -857,7 +913,7 @@ def delete_salary_structure_assignment_override(
 
 @router.post(
     "/payroll/runs/{run_id}/generate",
-    response_model=schemas.PayrollGenerateResultOut,
+    response_model=schemas_payroll.PayrollGenerateResultV2Out,
 )
 def generate_payroll_run(
     run_id: uuid.UUID,
@@ -865,35 +921,44 @@ def generate_payroll_run(
     current_user: models.User = Depends(_require_payroll_edit),
 ):
     """Generate / regenerate (H-11): allowed while the run is draft,
-    generated or approved -- regenerating voids an approval and records
-    this user as the maker. A locked / paid run is refused (409)."""
+    generated or approved -- regenerating voids an approval (recorded in
+    the run's activity) and records this user as the maker. A locked / paid
+    run is refused (409). Payroll redesign: `skipped` lists everyone in
+    scope who got no payslip, with a machine-readable reason."""
     company = db.get(models.Company, current_user.company_id)
     run = _owned_run(db, company.id, run_id, lock=True)
+    was_approved = run.status == payroll_period.RUN_APPROVED
+    skipped: list[dict] = []
     try:
-        slips = crud.generate_payroll_slips(db, company.id, run_id, actor_id=current_user.id)
+        slips = crud.generate_payroll_slips(db, company.id, run_id, actor_id=current_user.id, skipped=skipped)
     except payroll_period.PayrollStateError as exc:
         db.rollback()
         raise _state_error(exc) from exc
     except ValueError as exc:
         db.rollback()
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    payroll_period.record_generated(db, run, current_user.id, len(slips))
+    payroll_period.record_generated(db, run, current_user.id, len(slips), skipped_count=len(skipped))
     db.commit()
     db.refresh(run)
-    return schemas.PayrollGenerateResultOut(run=run, slips_generated=len(slips),
-                                            flagged_slips=run.flagged_slips or 0)
+    return schemas_payroll.PayrollGenerateResultV2Out(
+        run=payroll_workspace.enrich_run(db, run, current_user), slips_generated=len(slips),
+        flagged_slips=run.flagged_slips or 0, skipped_count=len(skipped),
+        skipped=sorted(skipped, key=lambda s: (s["reason"], s["employee_name"].lower())),
+        approval_voided=was_approved)
 
 
-def _transition(db: Session, current_user: models.User, run_id: uuid.UUID, action) -> models.PayrollRun:
+def _transition(db: Session, current_user: models.User, run_id: uuid.UUID, action, after=None):
     run = _owned_run(db, current_user.company_id, run_id, lock=True)
     try:
         action(db, run, current_user)
     except payroll_period.PayrollStateError as exc:
         db.rollback()
         raise _state_error(exc) from exc
+    if after is not None:
+        after(run)
     db.commit()
     db.refresh(run)
-    return run
+    return payroll_workspace.enrich_run(db, run, current_user)
 
 
 @router.post("/payroll/runs/{run_id}/approve", response_model=schemas.PayrollRunOut)
@@ -914,8 +979,14 @@ def lock_payroll_run(
     current_user: models.User = Depends(_require_payroll_edit),
 ):
     """Freezes an approved period: no regenerate / resync afterwards; later
-    corrections become arrears in the next run. Applies loan EMIs."""
-    return _transition(db, current_user, run_id, payroll_period.lock_run)
+    corrections become arrears in the next run. Applies loan EMIs. Payroll
+    redesign: salaries of employees without a bank account are held
+    automatically (best-effort here; POST /runs/{id}/publish is the
+    confirmed lock-and-publish step that reports what was published)."""
+    def auto_hold(run):
+        payroll_workspace._safe(db, lambda: payroll_workspace.auto_hold_missing_bank(db, run, current_user.id), [])
+
+    return _transition(db, current_user, run_id, payroll_period.lock_run, after=auto_hold)
 
 
 @router.post("/payroll/runs/{run_id}/mark-paid", response_model=schemas.PayrollRunOut)
@@ -1046,15 +1117,17 @@ def update_payslip_html_template(
 @router.delete("/payroll/payslip-html-templates/{template_id}", status_code=204)
 def delete_payslip_html_template(
     template_id: uuid.UUID,
+    reason: Annotated[str | None, Query(max_length=500)] = None,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(_require_payroll_edit),
 ):
     company = db.get(models.Company, current_user.company_id)
     try:
-        crud.delete_payslip_html_template(db, company.id, template_id)
+        crud.delete_payslip_html_template(db, company.id, template_id, reason)
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    crud.create_audit_log(db, company.id, current_user.id, "delete", "payslip_html_template", template_id)
+    crud.create_audit_log(db, company.id, current_user.id, "soft_delete", "payslip_html_template", template_id,
+                          changes={"reason": reason})
     db.commit()
 
 
@@ -1169,6 +1242,7 @@ def download_payslip_pdf(
         raise HTTPException(status_code=404, detail="Payslip not found")
     if scope == "self" and detail["employee"].id != current_user.employee_id:
         raise HTTPException(status_code=403, detail="You don't have permission to view this")
+    _require_released_for_self(scope, detail["run"])
     period = f"{detail['run'].period_year}-{detail['run'].period_month:02d}" if detail["run"] else "slip"
     pdf_bytes = payslip_pdf_bytes(db, company, detail)
     return Response(
@@ -1198,6 +1272,7 @@ def get_payslip_detail(
         raise HTTPException(status_code=404, detail="Payslip not found")
     if scope == "self" and detail["employee"].id != current_user.employee_id:
         raise HTTPException(status_code=403, detail="You don't have permission to view this")
+    _require_released_for_self(scope, detail["run"])
     slip = detail["slip"]
     run = detail["run"]
     return {
@@ -1205,7 +1280,7 @@ def get_payslip_detail(
         "employee_id": str(slip.employee_id),
         "month": f"{calendar.month_name[run.period_month]} {run.period_year}" if run else None,
         "working_days": slip.working_days,
-        "lop_days": slip.lop_days,
+        "lop_days": float(slip.lop_days or 0) + payroll_period.slip_lop_leave_days(slip),
         "gross_pay": float(slip.gross_pay),
         "total_deductions": float(slip.total_deductions),
         "net_pay": float(slip.net_pay),
@@ -1214,12 +1289,92 @@ def get_payslip_detail(
         "total_payable": round(float(slip.net_pay) + float(slip.reimbursements_total or 0), 2),
         "status": slip.status,
         "run_status": run.status if run else None,
-        "payable_days": float(slip.payable_days) if slip.payable_days is not None else None,
+        "payable_days": payroll_period.slip_paid_days(slip, run, detail.get("lop_day_basis"))
+        if slip.payable_days is not None else None,
+        "days_in_month": (run.to_date - run.from_date).days + 1 if run else None,
+        "lop_day_basis": detail.get("lop_day_basis"),
         "flags": [f for f in (slip.flags or "").split(",") if f],
         "deduction_carry_forward": float(slip.deduction_carry_forward or 0),
         "lines": detail["lines"],
         "reimbursements": detail["reimbursements"],
     }
+
+
+def _require_released_for_self(scope: str, run) -> None:
+    """Payroll redesign (defect 2): an employee sees a payslip only once its
+    run is locked or paid -- a generated / approved run can still change."""
+    if scope == "self" and (run is None or run.status not in crud.RELEASED_RUN_STATES):
+        raise HTTPException(status_code=404, detail="This payslip is not published yet.")
+
+
+def _set_next_cursor(response, limit: int | None, rows, make_cursor) -> None:
+    """A full page carries the next page's keyset cursor in X-Next-Cursor
+    (Performance & Scalability Guide s2); no header = last page. `response`
+    is not a Response when a handler is called directly as a function
+    (approval_inbox does that) -- then there is nothing to set."""
+    if isinstance(response, Response) and limit is not None and rows and len(rows) == limit:
+        response.headers["X-Next-Cursor"] = make_cursor(rows[-1])
+        response.headers["Access-Control-Expose-Headers"] = "X-Next-Cursor"
+
+
+_MAX_FILTER_EMPLOYEES = 500
+
+
+def _parse_employee_ids(raw: str | None) -> list[uuid.UUID] | None:
+    """`employee_ids=a,b,c` query filter -> UUIDs (None = no filter)."""
+    if raw is None or not raw.strip():
+        return None
+    try:
+        ids = [uuid.UUID(p.strip()) for p in raw.split(",") if p.strip()]
+    except ValueError:
+        raise HTTPException(status_code=422, detail="employee_ids must be comma-separated employee IDs")
+    if len(ids) > _MAX_FILTER_EMPLOYEES:
+        raise HTTPException(status_code=422, detail=f"At most {_MAX_FILTER_EMPLOYEES} employee_ids")
+    return ids
+
+
+def _parse_period(raw: str | None) -> tuple[int | None, int | None]:
+    """`period=YYYY-MM` query filter -> (year, month); (None, None) = all."""
+    if raw is None or not raw.strip():
+        return None, None
+    try:
+        year_s, month_s = raw.strip().split("-")
+        year, month = int(year_s), int(month_s)
+    except ValueError:
+        raise HTTPException(status_code=422, detail="period must be YYYY-MM")
+    if not (1 <= month <= 12 and 1900 <= year <= 9999):
+        raise HTTPException(status_code=422, detail="period must be YYYY-MM")
+    return year, month
+
+
+def _payslip_employee_scope(
+    current_user: models.User, scope: str, employee_ids: list[uuid.UUID] | None,
+) -> list[uuid.UUID] | None:
+    """Which employees' payslips the caller may list: self-scope = only
+    their own (an employee_ids filter can only narrow, never widen it);
+    org-scope = the filter as given (None = everyone in the company)."""
+    if scope != "self":
+        return employee_ids
+    own = current_user.employee_id
+    if own is None:
+        return []
+    if employee_ids is None or own in employee_ids:
+        return [own]
+    return []
+
+
+def _self_or_filtered_employee(
+    current_user: models.User, scope: str, employee_id: uuid.UUID | None,
+):
+    """Loans / tax declarations: the one employee to filter by, None for
+    the whole company (org-scope, no filter), or False = nothing visible
+    (self-scope without an employee record, or asking for someone else)."""
+    if scope != "self":
+        return employee_id
+    own = current_user.employee_id
+    if own is None or (employee_id is not None and employee_id != own):
+        return False
+    return own
 
 
 @router.get("/payroll/payslips", response_model=list[schemas.PayslipOut])
@@ -1229,21 +1384,60 @@ def list_payslips(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
     scope: str = Depends(get_payroll_scope),
+    # Server-side filters + keyset paging (Performance & Scalability Guide
+    # s1/s2). Plain defaults so the handler stays callable as a function.
+    employee_ids: str | None = None,
+    period: str | None = None,
+    cursor: str | None = None,
+    response: Response = None,
 ):
+    """Newest pay period first. employee_ids: comma-separated filter;
+    period: one pay period, YYYY-MM. A full page carries the next page's
+    keyset cursor in the X-Next-Cursor header; no header = last page."""
     company = db.get(models.Company, current_user.company_id)
-    # self-scope filters after the DB fetch, so pagination is only applied
-    # at the DB level for the org-wide (non-self) case -- otherwise a page
-    # could miss this caller's own rows entirely if they aren't in the
-    # first `limit` company-wide rows. The caller's own rows are paged after
-    # filtering, so limit/offset mean the same thing in both scopes (API-05).
-    if scope == "self":
-        payslips = crud.list_payslips(db, company.id)
-        own = [p for p in payslips if p["employee_id"] == current_user.employee_id]
-        return own[offset: offset + limit] if limit is not None else own[offset:]
-    return crud.list_payslips(db, company.id, limit=limit, offset=offset)
+    # Self-scope: the caller's own payslips, filtered AND paged in SQL, so
+    # limit/offset mean the same thing in both scopes (API-05). (It used to
+    # load every payslip of the company and filter in Python.)
+    ids = _payslip_employee_scope(current_user, scope, _parse_employee_ids(employee_ids))
+    if ids == []:
+        return []
+    year, month = _parse_period(period)
+    try:
+        rows = crud.list_payslips(
+            db, company.id, limit=limit, offset=offset, employee_ids=ids,
+            period_year=year, period_month=month, cursor=cursor,
+            # Self-scope: only slips of locked / paid runs (defect 2).
+            released_only=scope == "self",
+        )
+    except crud.InvalidCursor as exc:
+        raise HTTPException(status_code=400, detail="Invalid pagination cursor") from exc
+    _set_next_cursor(response, limit, rows, lambda r: crud.encode_cursor(r["period_key"], r["id"]))
+    return rows
+
+
+@router.get("/payroll/payslip-totals", response_model=None)
+def payslip_totals(
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+    scope: str = Depends(get_payroll_scope),
+    employee_ids: str | None = None,
+    period: str | None = None,
+) -> dict:
+    """{count, gross, net} over EVERY payslip matching GET /payroll/payslips'
+    filters (same scope rules) -- the Payslips drill-down header's figures,
+    computed in SQL rather than from the page the app has loaded."""
+    company = db.get(models.Company, current_user.company_id)
+    ids = _payslip_employee_scope(current_user, scope, _parse_employee_ids(employee_ids))
+    if ids == []:
+        return {"count": 0, "gross": 0, "net": 0}
+    year, month = _parse_period(period)
+    return crud.payslip_totals(db, company.id, employee_ids=ids, period_year=year, period_month=month,
+                               released_only=scope == "self")
 
 
 @router.get("/payroll/summary", response_model=schemas.PayrollSummaryOut)
+# Company-wide figures; the payroll `scope` (from get_payroll_scope) is part
+# of the key, and a "self" scope is refused (403) before anything is cached.
 def payroll_summary(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
@@ -1286,11 +1480,20 @@ def get_employee_salary_structure(
 
 @router.get("/payroll/runs", response_model=list[schemas.PayrollRunOut])
 def list_payroll_runs(
+    page: ListPage = Depends(),
+    year: int | None = Query(default=None, ge=1900, le=2200),
+    status: str | None = Query(default=None, max_length=12),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(_require_payroll_edit),
 ):
+    """Payroll redesign: each run also carries maker / checker names, review
+    state, headcount and totals, and can_approve / can_lock / ... for the
+    caller (see PayrollRunOut)."""
+    page = ListPage.of(page)
     company = db.get(models.Company, current_user.company_id)
-    return crud.list_payroll_runs(db, company.id)
+    runs = crud.list_payroll_runs(db, company.id, limit=page.limit, offset=page.offset,
+                              year=year, status=status)
+    return payroll_workspace.enrich_runs(db, runs, current_user)
 
 
 @router.post(
@@ -1353,23 +1556,52 @@ def list_reimbursements(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
     scope: str = Depends(get_payroll_scope),
+    # Server-side slices + keyset paging (Performance & Scalability Guide
+    # s1/s2). Plain defaults: approval_inbox calls this handler directly.
+    employee_id: uuid.UUID | None = None,
+    open_only: bool = False,
+    history: bool = False,
+    cursor: str | None = None,
+    response: Response = None,
+    id: uuid.UUID | None = None,  # noqa: A002 -- query param name
+    q: str | None = None,  # employee name / code contains (case-insensitive)
+    status: str | None = None,
 ):
+    """Newest claim_date first. open_only = pending claims; history = every
+    other status; employee_id narrows to one employee and id to one claim
+    (a deep-linked record) -- neither ever beyond what the caller may see,
+    since both only add WHERE clauses to the same visibility scope. A full page carries the next page's keyset cursor in
+    the X-Next-Cursor header; no header = last page."""
     company = db.get(models.Company, current_user.company_id)
     # Self-scope: the caller's own claims plus those of employees whose
     # requests they decide (reporting subtree / fallback approver) -- the
     # same scope as list_expense_reports. Own-only hid a report's claim from
     # an IC reporting manager who could still approve it.
+    visible_ids = None
     if scope == "self":
         visible_ids = crud.get_visible_employee_ids_for_requests(db, current_user, "expense_claim")
         if visible_ids is None:
             visible_ids = [current_user.employee_id] if current_user.employee_id else []
+    if employee_id is not None:
+        if visible_ids is not None and employee_id not in set(visible_ids):
+            return []
+        visible_ids = [employee_id]
+    try:
         claims = crud.list_reimbursements(
             db, company.id, employee_ids=visible_ids, limit=limit, offset=offset,
+            open_only=open_only, history=history, cursor=cursor, claim_id=id,
+            search=q, status=status,
         )
-    else:
-        claims = crud.list_reimbursements(db, company.id, limit=limit, offset=offset)
+    except crud.InvalidCursor as exc:
+        raise HTTPException(status_code=400, detail="Invalid pagination cursor") from exc
+    _set_next_cursor(response, limit, claims,
+                     lambda c: crud.encode_cursor(c.claim_date.isoformat(), c.id))
     approver_ids = {c.approver_id for c in claims if c.approver_id}
     names = crud.employee_display_names_bulk(db, approver_ids)
+    # Employees in one query (was a db.get per claim for decided_by_manager_type).
+    from .. import travel_expense as te
+
+    _keep = te.preload_employees(db, {c.employee_id for c in claims})  # noqa: F841 -- keeps them in the session
     return [_reimbursement_out(db, claim, names=names) for claim in claims]
 
 
@@ -1518,18 +1750,37 @@ def list_salary_revision_requests(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
     scope: str = Depends(get_payroll_scope),
+    # Keyset paging (Performance & Scalability Guide s2). Plain defaults:
+    # approval_inbox calls this handler directly.
+    cursor: str | None = None,
+    response: Response = None,
+    # Only rows with this raw status (the Approvals inbox fallback asks for
+    # 'pending'). Plain default.
+    status: str | None = None,
 ):
+    """A full page carries the next page's keyset cursor in the
+    X-Next-Cursor header; no header = last page."""
     company = db.get(models.Company, current_user.company_id)
-    # See list_payslips' identical comment -- self-scope filters after the
-    # DB fetch, then pages the caller's own rows (API-05).
-    if scope == "self":
-        requests = crud.list_salary_revision_requests(db, company.id)
-        requests = [r for r in requests if r.employee_id == current_user.employee_id]
-        requests = requests[offset: offset + limit] if limit is not None else requests[offset:]
-    else:
-        requests = crud.list_salary_revision_requests(db, company.id, limit=limit, offset=offset)
+    # Self-scope: only the caller's own rows, filtered and paged in SQL (it
+    # used to fetch every request of the company, then filter in Python).
+    try:
+        if scope == "self":
+            requests = crud.list_salary_revision_requests(
+                db, company.id, limit=limit, offset=offset, employee_id=current_user.employee_id,
+                cursor=cursor, status=status,
+            ) if current_user.employee_id else []
+        else:
+            requests = crud.list_salary_revision_requests(
+                db, company.id, limit=limit, offset=offset, cursor=cursor, status=status,
+            )
+    except crud.InvalidCursor as exc:
+        raise HTTPException(status_code=400, detail="Invalid pagination cursor") from exc
+    _set_next_cursor(response, limit, requests, lambda r: crud.encode_cursor("", r.id))
     approver_ids = {r.approver_id for r in requests if r.approver_id}
     names = crud.employee_display_names_bulk(db, approver_ids)
+    from .. import travel_expense as te
+
+    _keep = te.preload_employees(db, {r.employee_id for r in requests})  # noqa: F841 -- keeps them in the session
     return [_salary_revision_out(db, r, names=names) for r in requests]
 
 
@@ -1657,16 +1908,28 @@ def list_loans(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
     scope: str = Depends(get_payroll_scope),
+    # Server-side filter + keyset paging (Performance & Scalability Guide
+    # s1/s2). Plain defaults so the handler stays callable as a function.
+    employee_id: uuid.UUID | None = None,
+    cursor: str | None = None,
+    response: Response = None,
+    q: str | None = None,  # employee name / code contains (case-insensitive)
+    status: str | None = None,
 ):
+    """employee_id narrows to one employee (self-scope: only their own). A
+    full page carries the next page's keyset cursor in the X-Next-Cursor
+    header; no header = last page."""
     company = db.get(models.Company, current_user.company_id)
-    # See list_payslips' identical comment -- self-scope filters after the
-    # DB fetch, then pages the caller's own rows (API-05).
-    if scope == "self":
-        loans = crud.list_loans(db, company.id)
-        loans = [l for l in loans if l.employee_id == current_user.employee_id]
-        loans = loans[offset: offset + limit] if limit is not None else loans[offset:]
-    else:
-        loans = crud.list_loans(db, company.id, limit=limit, offset=offset)
+    target = _self_or_filtered_employee(current_user, scope, employee_id)
+    if target is False:
+        return []
+    try:
+        # Self-scope: the caller's own loans, filtered and paged in SQL (API-05).
+        loans = crud.list_loans(db, company.id, limit=limit, offset=offset,
+                                employee_id=target, cursor=cursor, search=q, status=status)
+    except crud.InvalidCursor as exc:
+        raise HTTPException(status_code=400, detail="Invalid pagination cursor") from exc
+    _set_next_cursor(response, limit, loans, lambda r: crud.encode_cursor("", r.id))
     return loans
 
 
@@ -1710,16 +1973,30 @@ def list_tax_declarations(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
     scope: str = Depends(get_payroll_scope),
+    # Server-side filter + keyset paging (Performance & Scalability Guide
+    # s1/s2). Plain defaults so the handler stays callable as a function.
+    employee_id: uuid.UUID | None = None,
+    cursor: str | None = None,
+    response: Response = None,
+    q: str | None = None,  # employee name / code contains (case-insensitive)
+    status: str | None = None,
 ):
+    """employee_id narrows to one employee (self-scope: only their own). A
+    full page carries the next page's keyset cursor in the X-Next-Cursor
+    header; no header = last page."""
     company = db.get(models.Company, current_user.company_id)
-    # See list_payslips' identical comment -- self-scope filters after the
-    # DB fetch, then pages the caller's own rows (API-05).
-    if scope == "self":
-        declarations = crud.list_tax_declarations(db, company.id)
-        declarations = [d for d in declarations if d.employee_id == current_user.employee_id]
-        declarations = declarations[offset: offset + limit] if limit is not None else declarations[offset:]
-    else:
-        declarations = crud.list_tax_declarations(db, company.id, limit=limit, offset=offset)
+    target = _self_or_filtered_employee(current_user, scope, employee_id)
+    if target is False:
+        return []
+    try:
+        # Self-scope: the caller's own declarations, filtered and paged in SQL (API-05).
+        declarations = crud.list_tax_declarations(
+            db, company.id, limit=limit, offset=offset, employee_id=target, cursor=cursor,
+            search=q, status=status,
+        )
+    except crud.InvalidCursor as exc:
+        raise HTTPException(status_code=400, detail="Invalid pagination cursor") from exc
+    _set_next_cursor(response, limit, declarations, lambda r: crud.encode_cursor("", r.id))
     return declarations
 
 

@@ -19,6 +19,7 @@ uploaded twice in a company. Every upload / edit / replace / delete is
 recorded in the upload history.
 """
 
+from typing import Annotated
 import datetime
 import hashlib
 import json
@@ -570,11 +571,11 @@ def rename_folder(folder_id: uuid.UUID, payload: FolderRename, db: Session = Dep
 
 
 @router.delete("/folders/{folder_id}", status_code=204)
-def delete_folder(folder_id: uuid.UUID, db: Session = Depends(get_db),
-                  current_user: models.User = Depends(get_current_user)):
+def delete_folder(folder_id: uuid.UUID, reason: Annotated[str | None, Query(max_length=500)] = None,
+                  db: Session = Depends(get_db), current_user: models.User = Depends(get_current_user)):
     """Deletes the folder with everything in it (sub-folders and documents;
-    soft, like a document delete -- the upload history keeps them, the files
-    leave storage). Needs the creator of the folder AND of everything in it,
+    soft, like a document delete -- the upload history keeps them and the
+    files stay in storage). Needs the creator of the folder AND of everything in it,
     or learning:delete (HR / Admin)."""
     f = _folder_or_404(db, current_user, folder_id, lock=True)
     _folder_lock(db, current_user.company_id)
@@ -592,18 +593,17 @@ def delete_folder(folder_id: uuid.UUID, db: Session = Depends(get_db),
                 if f.created_by_user_id == current_user.id else
                 "Only the folder's creator or HR / Admin can delete it."))
     now = datetime.datetime.now(datetime.timezone.utc)
-    urls = []
     for d in docs:
         d.is_deleted, d.deleted_at, d.deleted_by_user_id = True, now, current_user.id
-        urls.append(d.file_url)
+        d.delete_reason = (reason or "").strip()[:500] or None
         _history(db, current_user, d, "deleted", f'With folder "{f.name}"')
     for fid in sub:
         x = index[fid]
         x.is_deleted, x.deleted_at, x.deleted_by_user_id = True, now, current_user.id
-    crud.create_audit_log(db, current_user.company_id, current_user.id, "delete", "learning_folder", f.id)
+        x.delete_reason = (reason or "").strip()[:500] or None
+    crud.create_audit_log(db, current_user.company_id, current_user.id, "soft_delete", "learning_folder", f.id,
+                          changes={"reason": reason})
     db.commit()
-    for url in urls:
-        delete_uploaded_file(url)
 
 
 def _title_from(file_name: str) -> str:
@@ -706,6 +706,92 @@ def bulk_upload(  # sync def -> threadpool (blocking file/DB I/O)
             "skipped": skipped, "folders_created": created}
 
 
+@router.get("/trash")
+def list_trash(db: Session = Depends(get_db), current_user: models.User = Depends(get_current_user)):
+    """Soft-deleted documents / folders (HR / Admin: all; others: their own uploads / folders)."""
+    D, F = models.LearningDocument, models.LearningFolder
+    all_ = _has(db, current_user, "delete")
+    dq = select(D).where(D.company_id == current_user.company_id, D.is_deleted.is_(True))
+    fq = select(F).where(F.company_id == current_user.company_id, F.is_deleted.is_(True))
+    if not all_:
+        dq = dq.where(D.uploaded_by_user_id == current_user.id)
+        fq = fq.where(F.created_by_user_id == current_user.id)
+    out = [{"kind": "document", "id": d.id, "name": d.title, "deleted_at": d.deleted_at,
+            "deleted_by": d.deleted_by_user_id, "delete_reason": d.delete_reason}
+           for d in db.scalars(dq.order_by(D.deleted_at.desc()))]
+    out += [{"kind": "folder", "id": f.id, "name": f.name, "deleted_at": f.deleted_at,
+             "deleted_by": f.deleted_by_user_id, "delete_reason": f.delete_reason}
+            for f in db.scalars(fq.order_by(F.deleted_at.desc()))]
+    return sorted(out, key=lambda r: r["deleted_at"] or datetime.datetime.min.replace(tzinfo=datetime.timezone.utc),
+                  reverse=True)
+
+
+def _restore_rows(rows, stamp):
+    for r in rows:
+        r.is_deleted, r.deleted_at, r.deleted_by_user_id, r.delete_reason = False, None, None, None
+
+
+@router.post("/trash/documents/{doc_id}/restore")
+def restore_document(doc_id: uuid.UUID, db: Session = Depends(get_db),
+                     current_user: models.User = Depends(get_current_user)):
+    D, F = models.LearningDocument, models.LearningFolder
+    doc = db.scalar(select(D).where(D.id == doc_id, D.company_id == current_user.company_id,
+                                    D.is_deleted.is_(True)).with_for_update())
+    if doc is None:
+        raise HTTPException(status_code=404, detail="Deleted document not found")
+    if doc.uploaded_by_user_id != current_user.id and not _has(db, current_user, "delete"):
+        raise HTTPException(status_code=403, detail="Only the uploader or HR / Admin can restore this document.")
+    if doc.folder_id is not None:
+        folder = db.get(F, doc.folder_id)
+        if folder is None or folder.is_deleted:
+            raise HTTPException(status_code=409, detail="Can't restore: its folder is deleted. Restore the folder first.")
+    _restore_rows([doc], None)
+    try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Can't restore: the same file has been uploaded again.")
+    _history(db, current_user, doc, "updated", "Restored from trash")
+    crud.create_audit_log(db, current_user.company_id, current_user.id, "restore", "learning_document", doc.id)
+    db.commit()
+    return {"id": doc.id, "name": doc.title, "restored": True}
+
+
+@router.post("/trash/folders/{folder_id}/restore")
+def restore_folder(folder_id: uuid.UUID, db: Session = Depends(get_db),
+                   current_user: models.User = Depends(get_current_user)):
+    """Restores the folder plus the sub-folders / documents deleted with it (same timestamp)."""
+    D, F = models.LearningDocument, models.LearningFolder
+    f = db.scalar(select(F).where(F.id == folder_id, F.company_id == current_user.company_id,
+                                  F.is_deleted.is_(True)).with_for_update())
+    if f is None:
+        raise HTTPException(status_code=404, detail="Deleted folder not found")
+    if f.created_by_user_id != current_user.id and not _has(db, current_user, "delete"):
+        raise HTTPException(status_code=403, detail="Only the folder's creator or HR / Admin can restore it.")
+    if f.parent_id is not None:
+        parent = db.get(F, f.parent_id)
+        if parent is None or parent.is_deleted:
+            raise HTTPException(status_code=409, detail="Can't restore: its parent folder is deleted. Restore that first.")
+    stamp = f.deleted_at
+    subs, frontier = [f], [f.id]
+    while frontier:
+        kids = db.scalars(select(F).where(F.parent_id.in_(frontier), F.is_deleted.is_(True),
+                                          F.deleted_at == stamp)).all()
+        subs += kids
+        frontier = [k.id for k in kids]
+    docs = db.scalars(select(D).where(D.folder_id.in_([x.id for x in subs]), D.is_deleted.is_(True),
+                                      D.deleted_at == stamp)).all()
+    _restore_rows(subs + list(docs), stamp)
+    try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Can't restore: a folder or file with the same name now exists.")
+    crud.create_audit_log(db, current_user.company_id, current_user.id, "restore", "learning_folder", f.id)
+    db.commit()
+    return {"id": f.id, "name": f.name, "restored": True}
+
+
 @router.get("/{doc_id}")
 def get_document(doc_id: uuid.UUID, db: Session = Depends(get_db),
                  current_user: models.User = Depends(get_current_user)):
@@ -785,15 +871,15 @@ def update_document(
 
 
 @router.delete("/{doc_id}", status_code=204)
-def delete_document(doc_id: uuid.UUID, db: Session = Depends(get_db),
-                    current_user: models.User = Depends(get_current_user)):
-    """Soft delete (the upload history keeps it) + the file leaves storage."""
+def delete_document(doc_id: uuid.UUID, reason: Annotated[str | None, Query(max_length=500)] = None,
+                    db: Session = Depends(get_db), current_user: models.User = Depends(get_current_user)):
+    """Soft delete (the upload history keeps it); the stored file is kept."""
     doc = _get(db, current_user, doc_id, lock=True)
     if doc.uploaded_by_user_id != current_user.id and not _has(db, current_user, "delete"):
         raise HTTPException(status_code=403, detail="Only the uploader or HR / Admin can delete this document.")
     doc.is_deleted = True
     doc.deleted_at = datetime.datetime.now(datetime.timezone.utc)
     doc.deleted_by_user_id = current_user.id
+    doc.delete_reason = (reason or "").strip()[:500] or None
     _history(db, current_user, doc, "deleted")
     db.commit()
-    delete_uploaded_file(doc.file_url)

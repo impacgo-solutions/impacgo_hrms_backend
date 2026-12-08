@@ -17,7 +17,8 @@ from __future__ import annotations
 
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, Path
+from typing import Annotated
+from fastapi import APIRouter, Depends, HTTPException, Path, Query
 
 from .. import crud, models, schemas
 from .. import email_service as es
@@ -282,14 +283,16 @@ def update_email_template(
 def delete_email_template(
     template_id: uuid.UUID,
     email_kind: str = _KIND,
+    reason: Annotated[str | None, Query(max_length=500)] = None,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(require_hr_documents),
 ):
     try:
-        crud.delete_email_template(db, current_user.company_id, template_id)
+        crud.delete_email_template(db, current_user.company_id, template_id, reason)
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    crud.create_audit_log(db, current_user.company_id, current_user.id, "delete", f"{email_kind}_email_template", template_id)
+    crud.create_audit_log(db, current_user.company_id, current_user.id, "soft_delete", f"{email_kind}_email_template", template_id,
+                          changes={"reason": reason})
     db.commit()
 
 

@@ -112,10 +112,10 @@ class AssetImageTests(_QABase):
         self.assertEqual(self.client.delete(
             f"/api/asset-inventory/{self.asset['id']}/images/{imgs[0]['id']}").status_code, 404)
 
-    def test_deleting_asset_removes_its_image_files(self):
+    def test_deleting_asset_keeps_its_image_files(self):  # soft delete: restorable, so the files stay
         imgs = self.upload(("a.png", PNG, "image/png")).json()["images"]
         self.assertEqual(self.client.delete(f"/api/asset-inventory/{self.asset['id']}").status_code, 204)
-        self.assertFalse(self.on_disk(imgs[0]["url"]).exists())
+        self.assertTrue(self.on_disk(imgs[0]["url"]).exists())
 
     def test_upload_requires_asset_management_edit(self):
         ic = self.as_(self.login(self.new_employee(), IC))

@@ -41,6 +41,12 @@ engine = create_engine(
 )
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
+# PERF-MON: per-request query count / DB time and slow-statement logging.
+from .middleware.perf_monitor import install_query_timing  # noqa: E402
+
+if settings.perf_monitor_enabled:
+    install_query_timing(engine, settings)
+
 
 # SEC-08 / C15: tenant routing uses SET LOCAL (transaction-scoped, see
 # _apply_tenant_search_path), so a pooled connection never carries one
@@ -232,3 +238,4 @@ def get_db():
         yield db
     finally:
         db.close()
+

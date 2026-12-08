@@ -61,6 +61,20 @@ def _date(value: str | None) -> datetime.date | None:
     return rw._parse_date(value) if value else None
 
 
+# Opaque keyset cursor (Performance Guide s2/s10) on the list endpoints: pass
+# the previous response's next_cursor; limit/offset still work for older
+# clients. A cursor that can't be decoded is the client's error -> 400 (it
+# is a ValueError, which _BadInputAs422Route would otherwise turn into 422).
+_CURSOR = Query(None, max_length=1000, description="next_cursor of the previous page")
+
+
+def _paged(call):
+    try:
+        return call()
+    except crud.InvalidCursor as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 class Body(BaseModel):
     """Loose JSON object -- every field is validated by the service."""
     model_config = {"extra": "allow"}
@@ -126,9 +140,10 @@ def lookup(record_id: uuid.UUID, ctx: rw.Ctx = Depends(_ctx)):
 
 @router.get("/requisitions")
 def list_requisitions(status: str | None = None, search: str | None = None, department_id: uuid.UUID | None = None,
-                      limit: int = Query(50, ge=1, le=200), offset: int = Query(0, ge=0), ctx: rw.Ctx = Depends(_ctx)):
-    return rw.list_requisitions(ctx, status=_csv(status), search=search, department_id=department_id,
-                                limit=limit, offset=offset)
+                      limit: int = Query(50, ge=1, le=200), offset: int = Query(0, ge=0),
+                      cursor: str | None = _CURSOR, ctx: rw.Ctx = Depends(_ctx)):
+    return _paged(lambda: rw.list_requisitions(ctx, status=_csv(status), search=search, department_id=department_id,
+                                               limit=limit, offset=offset, cursor=cursor))
 
 
 def _req_detail(ctx: rw.Ctx, req_id: uuid.UUID) -> dict:
@@ -198,10 +213,10 @@ def create_opening_from_requisition(req_id: uuid.UUID, ctx: rw.Ctx = Depends(_ct
 @router.get("/job-openings")
 def list_openings(status: str | None = None, department_id: uuid.UUID | None = None, branch_id: uuid.UUID | None = None,
                   search: str | None = None, limit: int = Query(50, ge=1, le=200), offset: int = Query(0, ge=0),
-                  ctx: rw.Ctx = Depends(_ctx)):
+                  cursor: str | None = _CURSOR, ctx: rw.Ctx = Depends(_ctx)):
     ctx.require_view()
-    return rw.list_openings(ctx, status=_csv(status), department_id=department_id, branch_id=branch_id,
-                            search=search, limit=limit, offset=offset)
+    return _paged(lambda: rw.list_openings(ctx, status=_csv(status), department_id=department_id, branch_id=branch_id,
+                                           search=search, limit=limit, offset=offset, cursor=cursor))
 
 
 @router.post("/job-openings", status_code=201)
@@ -348,10 +363,11 @@ def list_applications(opening_id: uuid.UUID | None = None, status: str | None = 
                       owner_id: uuid.UUID | None = None, department_id: uuid.UUID | None = None, search: str | None = None,
                       date_from: str | None = None, date_to: str | None = None, exp_min: float | None = None,
                       exp_max: float | None = None, limit: int = Query(50, ge=1, le=200), offset: int = Query(0, ge=0),
-                      ctx: rw.Ctx = Depends(_ctx)):
-    return rw.list_applications(ctx, opening_id=opening_id, status=_csv(status), source=source, owner_id=owner_id,
-                                department_id=department_id, search=search, date_from=_date(date_from),
-                                date_to=_date(date_to), exp_min=exp_min, exp_max=exp_max, limit=limit, offset=offset)
+                      cursor: str | None = _CURSOR, ctx: rw.Ctx = Depends(_ctx)):
+    return _paged(lambda: rw.list_applications(
+        ctx, opening_id=opening_id, status=_csv(status), source=source, owner_id=owner_id,
+        department_id=department_id, search=search, date_from=_date(date_from),
+        date_to=_date(date_to), exp_min=exp_min, exp_max=exp_max, limit=limit, offset=offset, cursor=cursor))
 
 
 @router.get("/pipeline")
@@ -417,10 +433,12 @@ def application_action(application_id: uuid.UUID, action: str, body: Body | None
 def list_interviews(mine: bool = False, status: str | None = None, application_id: uuid.UUID | None = None,
                     opening_id: uuid.UUID | None = None, interviewer_id: uuid.UUID | None = None,
                     date_from: str | None = None, date_to: str | None = None,
-                    limit: int = Query(50, ge=1, le=200), offset: int = Query(0, ge=0), ctx: rw.Ctx = Depends(_ctx)):
-    return rw.list_interviews(ctx, mine=mine, status=_csv(status), application_id=application_id, opening_id=opening_id,
-                              interviewer_id=interviewer_id, date_from=_date(date_from), date_to=_date(date_to),
-                              limit=limit, offset=offset)
+                    limit: int = Query(50, ge=1, le=200), offset: int = Query(0, ge=0),
+                    cursor: str | None = _CURSOR, ctx: rw.Ctx = Depends(_ctx)):
+    return _paged(lambda: rw.list_interviews(
+        ctx, mine=mine, status=_csv(status), application_id=application_id, opening_id=opening_id,
+        interviewer_id=interviewer_id, date_from=_date(date_from), date_to=_date(date_to),
+        limit=limit, offset=offset, cursor=cursor))
 
 
 @router.post("/interviews", status_code=201)
@@ -640,9 +658,11 @@ def complete_round(interview_id: uuid.UUID, body: Decision, ctx: rw.Ctx = Depend
 @router.get("/offers")
 def list_offers(status: str | None = None, opening_id: uuid.UUID | None = None, search: str | None = None,
                 joining_from: str | None = None, joining_to: str | None = None,
-                limit: int = Query(50, ge=1, le=200), offset: int = Query(0, ge=0), ctx: rw.Ctx = Depends(_ctx)):
-    out = onb.list_offers(ctx, status=_csv(status), opening_id=opening_id, search=search,
-                          joining_from=_date(joining_from), joining_to=_date(joining_to), limit=limit, offset=offset)
+                limit: int = Query(50, ge=1, le=200), offset: int = Query(0, ge=0),
+                cursor: str | None = _CURSOR, ctx: rw.Ctx = Depends(_ctx)):
+    out = _paged(lambda: onb.list_offers(ctx, status=_csv(status), opening_id=opening_id, search=search,
+                                         joining_from=_date(joining_from), joining_to=_date(joining_to),
+                                         limit=limit, offset=offset, cursor=cursor))
     ctx.db.commit()
     return out
 
@@ -771,9 +791,10 @@ def offer_pdf(offer_id: uuid.UUID, ctx: rw.Ctx = Depends(_ctx)):
 @router.get("/preboarding")
 def list_preboarding(status: str | None = None, search: str | None = None, joining_from: str | None = None,
                      joining_to: str | None = None, limit: int = Query(50, ge=1, le=200), offset: int = Query(0, ge=0),
-                     ctx: rw.Ctx = Depends(_ctx)):
-    return onb.list_preboardings(ctx, status=_csv(status), search=search, joining_from=_date(joining_from),
-                                 joining_to=_date(joining_to), limit=limit, offset=offset)
+                     cursor: str | None = _CURSOR, ctx: rw.Ctx = Depends(_ctx)):
+    return _paged(lambda: onb.list_preboardings(ctx, status=_csv(status), search=search,
+                                                joining_from=_date(joining_from), joining_to=_date(joining_to),
+                                                limit=limit, offset=offset, cursor=cursor))
 
 
 def _pb_detail(ctx: rw.Ctx, pb_id) -> dict:

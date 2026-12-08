@@ -285,8 +285,8 @@ def update_template(db: Session, company_id: uuid.UUID, template_id: uuid.UUID, 
     return row
 
 
-def delete_template(db: Session, company_id: uuid.UUID, template_id: uuid.UUID) -> None:
-    crud._delete_html_template(db, _MODEL, company_id, template_id)
+def delete_template(db: Session, company_id: uuid.UUID, template_id: uuid.UUID, reason: str | None = None) -> None:
+    crud._delete_html_template(db, _MODEL, company_id, template_id, reason=reason)
 
 
 def activate_template(db: Session, company_id: uuid.UUID, template_id: uuid.UUID):

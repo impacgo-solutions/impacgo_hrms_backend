@@ -79,7 +79,7 @@ def change_my_password(
     if public_user_id is not None and auth_state.has_token_version(db):
         token_version = int(
             db.execute(
-                text("SELECT token_version FROM public.users WHERE id = :id"), {"id": public_user_id}
+                text("SELECT token_version FROM public.users WHERE id = :id AND deleted_at IS NULL"), {"id": public_user_id}
             ).scalar() or 0
         )
     roles = crud.get_user_roles(db, current_user.id)

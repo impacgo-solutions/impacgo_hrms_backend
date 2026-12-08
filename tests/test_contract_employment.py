@@ -495,6 +495,24 @@ class ContractPayrollTests(_TenantTx):
         slip = self.slip_snapshot(crud._compute_and_write_slip, run, emp)
         self.assertNotIn("CONTRACT-FEE", [c for c, _ in slip[3]])
 
+    def test_freelancer_fixed_stipend_is_an_extra_earning_only_when_enabled(self):
+        emp = next((e for e in self.employees_with_structure() if not crud.is_contract_employee(e)), None)
+        if emp is None:
+            self.skipTest("needs an employee")
+        emp.employment_type = "Freelancer"
+        emp.contract_rate_amount, emp.contract_rate_unit = 500, "hourly"
+        run = self.make_run()
+        off = self.slip_snapshot(crud._compute_and_write_slip, run, emp)
+        self.assertNotIn("FL-STIPEND", [c for c, _ in off[3]])
+        emp.freelancer_stipend_enabled, emp.freelancer_stipend_monthly = True, 15000
+        on = self.slip_snapshot(crud._compute_and_write_slip, run, emp)
+        lines = dict(on[3])
+        self.assertEqual(lines.get("FL-STIPEND"), 15000.0)
+        self.assertEqual(on[0], off[0] + 15000.0)  # gross rises by exactly the stipend
+        emp.freelancer_stipend_enabled = False
+        again = self.slip_snapshot(crud._compute_and_write_slip, run, emp)
+        self.assertNotIn("FL-STIPEND", [c for c, _ in again[3]])
+
     def test_payroll_for_non_contract_employees_is_byte_identical(self):
         before = _without_contract_rules(crud._compute_and_write_slip, payroll=True)
         run = self.make_run()

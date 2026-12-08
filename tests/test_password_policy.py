@@ -44,6 +44,7 @@ _TENANT = dict(tenant_slug="acme-two", company_name="Acme Two", contact_name="Ol
                contact_email="olga@acme-two.example.com")
 SETTERS = {
     "EmployeeCreate (create)": (schemas.EmployeeCreate, "password", _EMPLOYEE, 8),
+    "ChangeMyPasswordRequest (self-service)": (schemas.ChangeMyPasswordRequest, "new_password", {"confirm_password": "x"}, 8),
     "PasswordResetRequest (admin reset)": (schemas.PasswordResetRequest, "new_password", {}, 8),
     "HrmsAdminCreate (tenant owner create)": (schemas.HrmsAdminCreate, "owner_password", _TENANT, 8),
     "HrmsAdminPasswordResetRequest (owner reset)": (schemas.HrmsAdminPasswordResetRequest, "new_password", {}, 8),
@@ -53,7 +54,8 @@ SETTERS = {
                                                  dict(current_password="anything"), 12),
 }
 NOT_SETTERS = {"LoginRequest.password", "SuperAdminLoginRequest.password",
-               "SuperAdminChangePasswordRequest.current_password"}
+               "SuperAdminChangePasswordRequest.current_password",
+               "ChangeMyPasswordRequest.confirm_password"}
 
 
 def _errors(model, field, extra, password):

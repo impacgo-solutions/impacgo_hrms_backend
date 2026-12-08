@@ -251,7 +251,8 @@ def offer_out(ctx: Ctx, o: models.Offer, *, detail: bool = False) -> dict:
 
 
 def list_offers(ctx: Ctx, *, status: list[str] | None = None, opening_id=None, search: str | None = None,
-                joining_from=None, joining_to=None, limit: int = 50, offset: int = 0) -> dict:
+                joining_from=None, joining_to=None, limit: int = 50, offset: int = 0,
+                cursor: str | None = None) -> dict:
     ctx.require_view()
     expire_due_offers(ctx.db, ctx.company_id)
     q = (select(models.Offer).join(models.JobApplication, models.JobApplication.id == models.Offer.application_id)
@@ -271,9 +272,15 @@ def list_offers(ctx: Ctx, *, status: list[str] | None = None, opening_id=None, s
     if joining_to:
         q = q.where(models.Offer.proposed_joining_date <= joining_to)
     total = ctx.db.scalar(select(func.count()).select_from(q.subquery())) or 0
-    rows = ctx.db.scalars(q.order_by(models.Offer.offer_date.desc(), models.Offer.version.desc())
-                          .limit(limit).offset(offset)).all()
-    return {"items": [offer_out(ctx, o) for o in rows], "total": total}
+    rows, next_cursor = rw.keyset_page(ctx.db, q, _OFFER_KEYS, models.Offer.id,
+                                       limit=limit, offset=offset, cursor=cursor)
+    return {"items": [offer_out(ctx, o) for o in rows], "total": total, "next_cursor": next_cursor}
+
+
+# Keyset order (rw.keyset_page): offer_date DESC, version DESC (both NULLS
+# FIRST, the Postgres default they always used), id.
+_OFFER_KEYS = (rw.SortKey(models.Offer.offer_date, desc=True, nulls_first=True),
+               rw.SortKey(models.Offer.version, desc=True, nulls_first=True))
 
 
 _OFFER_FIELDS = ("designation", "work_mode", "employment_type", "salary_breakup", "benefits", "probation_months",
@@ -1017,7 +1024,8 @@ def _work_email_suggestion(ctx: Ctx, p: models.Preboarding) -> str | None:
 
 
 def list_preboardings(ctx: Ctx, *, status: list[str] | None = None, search: str | None = None,
-                      joining_from=None, joining_to=None, limit: int = 50, offset: int = 0) -> dict:
+                      joining_from=None, joining_to=None, limit: int = 50, offset: int = 0,
+                      cursor: str | None = None) -> dict:
     ctx.require_view()
     q = (select(models.Preboarding).join(models.Candidate, models.Candidate.id == models.Preboarding.candidate_id)
          .where(models.Preboarding.company_id == ctx.company_id))
@@ -1030,8 +1038,14 @@ def list_preboardings(ctx: Ctx, *, status: list[str] | None = None, search: str 
     if joining_to:
         q = q.where(models.Preboarding.joining_date <= joining_to)
     total = ctx.db.scalar(select(func.count()).select_from(q.subquery())) or 0
-    rows = ctx.db.scalars(q.order_by(models.Preboarding.joining_date.asc().nulls_last()).limit(limit).offset(offset)).all()
-    return {"items": [{**preboarding_summary(ctx, p), "actions": preboarding_actions(ctx, p)} for p in rows], "total": total}
+    rows, next_cursor = rw.keyset_page(ctx.db, q, _PREBOARDING_KEYS, models.Preboarding.id,
+                                       limit=limit, offset=offset, cursor=cursor)
+    return {"items": [{**preboarding_summary(ctx, p), "actions": preboarding_actions(ctx, p)} for p in rows],
+            "total": total, "next_cursor": next_cursor}
+
+
+# Keyset order (rw.keyset_page): joining_date ASC NULLS LAST, id.
+_PREBOARDING_KEYS = (rw.SortKey(models.Preboarding.joining_date, nulls_first=False),)
 
 
 def _require_active(p: models.Preboarding) -> None:
@@ -1626,8 +1640,11 @@ def create_employee(ctx: Ctx, p: models.Preboarding, data: dict) -> dict:
         except HTTPException as exc:
             raise EmployeeCreationFailed(422, str(exc.detail), code="validation") from exc
     try:
-        with ctx.db.begin_nested():
-            employee = crud.create_employee(ctx.db, ctx.company_id, payload)
+        from . import keycloak_sync
+
+        # undo_on_error: a failure inside the savepoint also deletes the Keycloak user created inside it.
+        with ctx.db.begin_nested(), keycloak_sync.undo_on_error(ctx.db):
+            employee = crud.create_employee(ctx.db, ctx.company_id, payload, sync_keycloak=True, actor_id=ctx.user.id)
             employee.created_by = ctx.user.id
             if crud.is_freelancer(employee):
                 # Freelancer hire: rate (with its history) from the joining date.
@@ -1649,6 +1666,9 @@ def create_employee(ctx: Ctx, p: models.Preboarding, data: dict) -> dict:
             crud.create_audit_log(ctx.db, ctx.company_id, ctx.user.id, "create", "employee", employee.id)
     except EmployeeInputError as exc:
         raise EmployeeCreationFailed(422, str(exc), code="validation") from exc
+    except HTTPException as exc:  # Keycloak: 502 "nothing was saved" / 422 password policy
+        raise EmployeeCreationFailed(exc.status_code, exc.detail if isinstance(exc.detail, str) else "Keycloak error",
+                                     code="keycloak") from exc
     except (ValueError, IntegrityError) as exc:
         msg = str(exc) if isinstance(exc, ValueError) else \
             "Could not create the employee -- the work email may already be in use. Please try again."

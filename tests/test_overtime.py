@@ -46,6 +46,10 @@ class OvertimeTests(unittest.TestCase):
         self.conn.execute(text(f'SET LOCAL search_path TO "{TENANT}", public'))
         self.db = Session(bind=self.conn, join_transaction_mode="create_savepoint")
         database.set_session_tenant_slug(self.db, TENANT)
+        # Registered before any skipTest(): a skip raised in setUp never runs
+        # tearDown, which leaked one pooled connection per skipped test until
+        # the pool was exhausted (QueuePool limit reached).
+        self.addCleanup(self._release)
         mock.patch.object(email_service._executor, "submit", lambda *a, **k: None).start()
         users = self.db.scalars(select(models.User)).all()
         self.owner = next((u for u in users if (r := crud.get_user_primary_role(self.db, u.id)) is not None
@@ -73,7 +77,7 @@ class OvertimeTests(unittest.TestCase):
         self.base_shift = self.make_shift("QA OT base", "00:30", "05:30")
         crud.create_shift_assignment(self.db, self.employee.id, self.base_shift, WORK_DATE - datetime.timedelta(days=60))
 
-    def tearDown(self):
+    def _release(self):
         mock.patch.stopall()
         self.db.close()
         self.outer.rollback()

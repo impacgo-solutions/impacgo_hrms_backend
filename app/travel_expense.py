@@ -535,11 +535,8 @@ def _check_line_receipts(db: Session, claim: models.ExpenseClaim, p: schemas.Exp
 
 
 def drop_attachments(db: Session, ids: Iterable[uuid.UUID]) -> None:
-    """Deletes receipts no expense row uses any more (file and record)."""
-    from .storage import delete_uploaded_file
-
+    """Soft-deletes receipts no expense row uses any more (the stored file is kept)."""
     for a in db.scalars(select(models.Attachment).where(models.Attachment.id.in_(list(ids)))).all():
-        delete_uploaded_file(a.file_url)
         crud.delete_attachment(db, a)
 
 
@@ -621,6 +618,64 @@ def can_record_payment(db: Session, user: models.User, employee_id: uuid.UUID | 
             or matrix.get("payroll_process") in ("e", "a"))
 
 
+def preload_employees(db: Session, employee_ids) -> list:
+    """Puts these employees and their departments into the session in two
+    queries, so per-row db.get(Employee / Department) calls in the *_out
+    builders below hit the identity map instead of the database.
+
+    The session's identity map only holds WEAK references: the caller must
+    keep the returned list alive until the rows are built (assign it to a
+    local), or the objects are garbage-collected and db.get queries again."""
+    from sqlalchemy.orm import selectinload
+
+    ids = {i for i in employee_ids if i}
+    if not ids:
+        return []
+    return list(db.scalars(select(models.Employee).options(selectinload(models.Employee.department))
+                           .where(models.Employee.id.in_(ids))).all())
+
+
+class ExpenseListPrefetch:
+    """Everything expense_report_out looks up per claim, loaded once for a
+    whole list (Performance & Scalability Guide s9 -- the Expense Reports
+    list / Approvals inbox ran ~3 queries per claim)."""
+
+    def __init__(self, receipts: dict, viewer_can_record: bool | None, keep_alive: list):
+        self.receipts = receipts
+        self.viewer_can_record = viewer_can_record
+        # Strong references to the preloaded rows: the identity map is weak,
+        # so without these db.get would query again (see preload_employees).
+        self.keep_alive = keep_alive
+
+
+def prefetch_expense_list(db: Session, claims: list, viewer: models.User | None) -> ExpenseListPrefetch:
+    """Loads, for [claims] (with lines / advances already loaded): their
+    employees + departments, company, projects, tasks and advances into the
+    session (so expense_report_out's db.get calls hit the identity map), the
+    receipt attachments, and whether [viewer] may record payments."""
+    keep_alive: list = preload_employees(db, {c.employee_id for c in claims})
+    for model, ids in (
+        (models.Company, {c.company_id for c in claims}),
+        (models.Project, {c.project_id for c in claims if c.project_id}),
+        (models.TaskBoardCard, {c.task_id for c in claims if c.task_id}),
+        (models.EmployeeAdvance, {link.advance_id for c in claims for link in c.advances}),
+    ):
+        if ids:
+            keep_alive.extend(db.scalars(select(model).where(model.id.in_(ids))).all())
+    receipt_ids = {l.receipt_attachment_id for c in claims for l in c.lines if l.receipt_attachment_id}
+    receipts = {
+        a.id: schemas.AttachmentOut(id=a.id, file_name=a.file_name, file_url=a.file_url,
+                                    mime_type=a.mime_type, size_bytes=a.size_bytes)
+        for a in db.scalars(select(models.Attachment).where(models.Attachment.id.in_(receipt_ids)))
+    } if receipt_ids else {}
+    viewer_can = None
+    if viewer is not None and any(c.status == "approved" for c in claims):
+        # can_record_payment without the "not their own claim" part, which
+        # expense_report_out applies per claim.
+        viewer_can = can_record_payment(db, viewer)
+    return ExpenseListPrefetch(receipts, viewer_can, keep_alive)
+
+
 def expense_report_out(
     db: Session,
     claim: models.ExpenseClaim,
@@ -628,7 +683,11 @@ def expense_report_out(
     codes: dict[uuid.UUID, str] | None = None,
     viewer: models.User | None = None,
     custom_values: dict[uuid.UUID, dict[str, str]] | None = None,
+    prefetched: "ExpenseListPrefetch | None" = None,
 ) -> schemas.ExpenseReportOut:
+    """[prefetched] (from prefetch_expense_list) when building many claims:
+    receipts, advances and the viewer's payment right then come from it
+    instead of a few queries per claim. Output is identical either way."""
     def name(employee_id: uuid.UUID | None) -> str:
         if employee_id is None:
             return "—"
@@ -643,13 +702,18 @@ def expense_report_out(
     project = db.get(models.Project, claim.project_id) if claim.project_id else None
     task = db.get(models.TaskBoardCard, claim.task_id) if claim.task_id else None
     receipt_ids = [l.receipt_attachment_id for l in claim.lines if l.receipt_attachment_id]
-    receipts = {
-        a.id: schemas.AttachmentOut(id=a.id, file_name=a.file_name, file_url=a.file_url,
-                                    mime_type=a.mime_type, size_bytes=a.size_bytes)
-        for a in db.scalars(select(models.Attachment).where(models.Attachment.id.in_(receipt_ids)))
-    } if receipt_ids else {}
+    if prefetched is not None:
+        receipts = {rid: prefetched.receipts[rid] for rid in receipt_ids if rid in prefetched.receipts}
+    else:
+        receipts = {
+            a.id: schemas.AttachmentOut(id=a.id, file_name=a.file_name, file_url=a.file_url,
+                                        mime_type=a.mime_type, size_bytes=a.size_bytes)
+            for a in db.scalars(select(models.Attachment).where(models.Attachment.id.in_(receipt_ids)))
+        } if receipt_ids else {}
     advances = []
     for link in claim.advances:
+        # Prefetched advances are already in the session (identity map), so
+        # db.get costs no query then.
         adv = db.get(models.EmployeeAdvance, link.advance_id)
         advances.append(schemas.ExpenseAdvanceOut(
             advance_id=link.advance_id, allocated_amount=float(link.allocated_amount),
@@ -686,8 +750,12 @@ def expense_report_out(
         total_taxes=float(claim.total_taxes or 0), advance_amount=float(claim.advance_amount or 0),
         net_payable=float(claim.total_amount or 0), submitted_at=claim.submitted_at,
         can_edit=bool(viewer and viewer.employee_id == claim.employee_id and claim.status in EDITABLE_STATUSES),
-        can_record_payment=bool(viewer and claim.status == "approved"
-                                and can_record_payment(db, viewer, claim.employee_id)),
+        can_record_payment=bool(viewer and claim.status == "approved" and (
+            # Same rule as can_record_payment(): the viewer's right (decided
+            # once per list when prefetched), never on their own claim.
+            (prefetched.viewer_can_record and viewer.employee_id != claim.employee_id)
+            if prefetched is not None and prefetched.viewer_can_record is not None
+            else can_record_payment(db, viewer, claim.employee_id))),
         custom_fields=(custom_values.get(claim.id, {}) if custom_values is not None else
                        form_config.load_custom_values(db, claim.company_id, "expense_claim", [claim.id]).get(claim.id, {})),
     )

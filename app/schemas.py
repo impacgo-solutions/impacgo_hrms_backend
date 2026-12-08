@@ -687,6 +687,9 @@ class EmployeeCreate(BaseModel):
     # ISO 4217 code of rate_amount (currencies.CURRENCIES); blank = the
     # company's default currency.
     rate_currency: str | None = Field(default=None, max_length=3)
+    # Freelancer only: an optional fixed monthly stipend (off = no stipend), in the rate currency.
+    stipend_enabled: bool = False
+    stipend_monthly: float | None = Field(default=None, gt=0, le=10000000)
     # Contract only (rejected for any other type). Both are required for a
     # Contract by POST /api/employees (which also checks the end date isn't
     # already past); other creators (recruitment hire, WorkTrack, imports)
@@ -1738,6 +1741,9 @@ class PayslipOut(BaseModel):
     # Approved Travel/Expense reimbursements paid with this slip -- separate
     # from gross/deductions/net (never salary).
     reimbursements: int = 0
+    # The run's status (processed / approved / locked / paid): lets the app
+    # label a slip Processing / Released / Paid.
+    run_status: str | None = None
 
 
 class PayrollSummaryOut(BaseModel):
@@ -1991,6 +1997,12 @@ class SalaryComponentOut(BaseModel):
     # reimbursements, LOP, ...) -- it can't be put in a salary structure.
     automatic_reason: str | None = None
     custom_fields: dict[str, str] = {}
+    is_active: bool = True
+    # Filled by the list endpoint: where the component is used, and whether
+    # the system owns it (cannot be deleted / retyped).
+    used_in_structures: int = 0
+    used_in_payslips: int = 0
+    is_system: bool = False
 
     model_config = {"from_attributes": True}
 
@@ -2003,7 +2015,8 @@ class SalaryComponentOut(BaseModel):
 
 class SalaryComponentCreate(BaseModel):
     name: str = Field(min_length=1, max_length=80)
-    code: str = Field(min_length=1, max_length=15)
+    # Optional: made from the name when left out.
+    code: str | None = Field(default=None, min_length=1, max_length=15)
     # 'earning'/'deduction' are the original values; 'benefit' (employer-
     # cost, never touches employee net pay) and 'tax' (deduction computed
     # via the TDS estimate, or an admin-configured fixed/percent override)
@@ -2035,6 +2048,7 @@ class SalaryComponentUpdate(BaseModel):
     component_type: str | None = Field(default=None, min_length=1, max_length=20)
     calc_type: str | None = Field(default=None, min_length=1, max_length=20)
     is_taxable: bool | None = None
+    is_active: bool | None = None
     custom_fields: dict[str, Any] | None = None
 
 
@@ -2070,16 +2084,38 @@ class SalaryStructureLineOut(BaseModel):
     percent: float | None
 
 
+class SalaryStructureSuggestedFor(BaseModel):
+    """Payroll redesign: who a structure is "Recommended" for when assigning
+    (same columns as the Phase 4 eligibility tags below)."""
+
+    department_id: uuid.UUID | None = None
+    designation_id: uuid.UUID | None = None
+    branch_id: uuid.UUID | None = None
+    grade: str | None = Field(default=None, max_length=50)
+
+
 class SalaryStructureCreate(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     # Omitted = today (company timezone).
     effective_from: datetime.date | None = None
-    lines: list[SalaryStructureLineIn] = Field(min_length=1)
+    # Required unless copy_from is given (then omitted = the source's lines).
+    lines: list[SalaryStructureLineIn] = []
     # Phase 4: optional eligibility tags -- null means "applies to everyone".
     department_id: uuid.UUID | None = None
     designation_id: uuid.UUID | None = None
     branch_id: uuid.UUID | None = None
     grade: str | None = Field(default=None, max_length=50)
+    # Payroll redesign: "Create from existing structure" -- copies the source
+    # structure's lines (and tags, unless given here or in suggested_for).
+    copy_from: uuid.UUID | None = None
+    # Payroll redesign: alias of the eligibility tags above (wins over them).
+    suggested_for: SalaryStructureSuggestedFor | None = None
+
+    @model_validator(mode="after")
+    def _lines_or_copy(self):
+        if not self.lines and self.copy_from is None:
+            raise ValueError("A salary structure needs at least one line (or copy_from).")
+        return self
 
 
 class SalaryStructureUpdate(BaseModel):
@@ -2105,6 +2141,9 @@ class SalaryStructureListItemOut(BaseModel):
     branch_id: uuid.UUID | None = None
     branch_name: str | None = None
     grade: str | None = None
+    # Payroll redesign: employees whose current salary uses this structure
+    # (delete / deactivate should be disabled while > 0).
+    employee_count: int = 0
 
 
 class SalaryStructureAssignmentCreate(BaseModel):
@@ -2251,6 +2290,38 @@ class PayrollRunOut(BaseModel):
     paid_at: datetime.datetime | None = None
     # H-16: slips whose deductions were capped at gross pay.
     flagged_slips: int = 0
+    # Payroll redesign (filled by the run endpoints; None when not computed):
+    # who did what, where the run is in review, the run's headcount/totals,
+    # and what the CURRENT user may do next.
+    period_label: str | None = None
+    generated_by_name: str | None = None
+    approved_by_name: str | None = None
+    locked_by_name: str | None = None
+    paid_by_name: str | None = None
+    # not_generated | in_review | pending_approval | sent_back | approved | locked | paid
+    review_state: str | None = None
+    submitted_at: datetime.datetime | None = None
+    submitted_by: uuid.UUID | None = None
+    submitted_by_name: str | None = None
+    submit_note: str | None = None
+    pending_approver_id: uuid.UUID | None = None
+    pending_approver_name: str | None = None
+    sent_back_at: datetime.datetime | None = None
+    sent_back_by_name: str | None = None
+    send_back_comment: str | None = None
+    slip_count: int | None = None
+    gross_total: float | None = None
+    net_total: float | None = None
+    held_count: int | None = None
+    # Paid run: salaries released after payment that still need to be paid.
+    late_payable_count: int | None = None
+    can_generate: bool | None = None
+    can_submit: bool | None = None
+    can_approve: bool | None = None
+    can_send_back: bool | None = None
+    can_lock: bool | None = None
+    can_mark_paid: bool | None = None
+    approve_blocked_reason: str | None = None
 
     model_config = {"from_attributes": True}
 
@@ -2288,6 +2359,13 @@ class EmployeeRateHistoryOut(BaseModel):
     created_at: datetime.datetime | None = None
 
 
+class EmployeeStipendUpdate(BaseModel):
+    """PUT /api/employees/{id}/stipend -- a Freelancer's optional fixed monthly stipend."""
+
+    enabled: bool
+    monthly_amount: float | None = Field(default=None, gt=0, le=10000000)
+
+
 class EmployeeRateOut(BaseModel):
     """GET/POST /api/employees/{id}/rate -- a Freelancer's pay rate."""
 
@@ -2300,6 +2378,8 @@ class EmployeeRateOut(BaseModel):
     # converted, so payroll leaves that freelancer out (paid outside it).
     payroll_currency: str | None = None
     effective_from: datetime.date | None = None
+    stipend_enabled: bool = False
+    stipend_monthly: float | None = None
     can_edit: bool
     history: list[EmployeeRateHistoryOut]
 
@@ -3127,6 +3207,10 @@ class AssetAssignmentOut(BaseModel):
     returned_on: datetime.date | None
     return_condition: str | None
     return_notes: str | None
+    # The assigned asset's name/model, so the Assignment tab needn't hold
+    # the (paged) inventory to label its rows.
+    asset_name: str | None = None
+    asset_model: str | None = None
 
 
 class AssetAssignmentCreate(BaseModel):
@@ -4675,7 +4759,7 @@ class CompanySettingsOut(BaseModel):
     working_hours_end: datetime.time | None = None
     probation_period_days: int = 90
     notice_period_days: int = 30
-    pf_wage_ceiling: float = 15000
+    pf_wage_ceiling: float | None = None
     # None = no limit configured -- Work Entry/Timesheet backdating is then
     # unrestricted, matching every tenant that hasn't set this.
     work_entry_backdate_days: int | None = None
@@ -5040,6 +5124,20 @@ class ReportPdfLabelValue(BaseModel):
     value: str = Field(max_length=300)
 
 
+class ReportCsvExportRequest(BaseModel):
+    """POST /api/reports/export/csv -- the report the viewer is looking at,
+    re-run on the server for the caller and streamed as CSV (Performance &
+    Scalability Guide s7: the file is no longer built in the browser)."""
+    title: str = Field(default="report", min_length=1, max_length=150)
+    report_type: str = Field(min_length=1, max_length=40)
+    params: dict[str, str | None] = Field(default_factory=dict, max_length=30)
+    drill_down_column: str | None = Field(default=None, max_length=120)
+    drill_down_value: str | None = Field(default=None, max_length=300)
+    # POST /export-jobs only: the file type of the background export
+    # (csv | xlsx). /export/csv always returns CSV.
+    format: str = Field(default="csv", pattern=r"^(csv|xlsx)$")
+
+
 class ReportPdfExportRequest(BaseModel):
     """POST /api/reports/export/pdf -- the exact report the viewer is
     looking at (after filters / drill-down), rendered server-side into a
@@ -5061,6 +5159,26 @@ class ReportPdfExportRequest(BaseModel):
     columns: list[str] = Field(default_factory=list, max_length=40)
     rows: list[list[str]] = Field(default_factory=list, max_length=10000)
     charts: list[ReportChart] = Field(default_factory=list, max_length=12)
+
+
+class ReportExportJobOut(BaseModel):
+    """A background report export (POST /api/reports/export-jobs, see
+    app/report_export_jobs.py). status: queued | running | done | failed |
+    expired; download_url is set once it's done."""
+    id: uuid.UUID
+    report_type: str
+    title: str
+    format: str
+    status: str
+    file_name: str | None = None
+    file_size: int | None = None
+    row_count: int | None = None
+    error: str | None = None
+    created_at: datetime.datetime | None = None
+    started_at: datetime.datetime | None = None
+    finished_at: datetime.datetime | None = None
+    expires_at: datetime.datetime | None = None
+    download_url: str | None = None
 
 
 # ── HRMS Super Admin (platform-level, public-schema) ───────────────────────
@@ -5536,6 +5654,10 @@ class OvertimeReportOut(BaseModel):
     total_worked: str
     total_amount: float
     total_leave_days: float
+    # Totals above cover every match; `rows` holds the newest row_limit when
+    # more matched (truncated=True).
+    truncated: bool = False
+    row_limit: int = 5000
 
 
 # ── Holiday Calendar > Upload Document (routers/holiday_imports.py) ─────────

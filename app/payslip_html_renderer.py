@@ -63,7 +63,9 @@ def build_payslip_placeholders(slip_detail: dict, company) -> dict[str, str]:
     income_tax = sum(l["amount"] for l in tax_lines)
     other_deductions = sum(l["amount"] for l in non_tax_deduction_lines)
     pf_deduction = pf_line["amount"] if pf_line else 0.0
-    paid_days = float(slip.working_days) - float(slip.lop_days)
+    from . import payroll_period as _pp
+    lop_leave = _pp.slip_lop_leave_days(slip)
+    paid_days = _pp.slip_paid_days(slip, run, slip_detail.get("lop_day_basis"))
     has_bank_details = bool(employee and employee.bank_name and employee.bank_account_no)
 
     # Year-To-Date -- each line's own real ytd_amount from crud.
@@ -72,9 +74,10 @@ def build_payslip_placeholders(slip_detail: dict, company) -> dict[str, str]:
     # from the current month's figure alone).
     basic_salary_ytd = basic_line["ytd_amount"] if basic_line else 0.0
     variable_pay_ytd = variable_line["ytd_amount"] if variable_line else 0.0
-    gross_earnings_ytd = sum(l["ytd_amount"] for l in earning_lines)
-    income_tax_ytd = sum(l["ytd_amount"] for l in tax_lines)
-    total_deductions_ytd = sum(l["ytd_amount"] for l in deduction_lines)
+    ytd_totals = slip_detail.get("ytd_totals") or {}
+    gross_earnings_ytd = ytd_totals.get("earning", sum(l["ytd_amount"] for l in earning_lines))
+    income_tax_ytd = ytd_totals.get("tax", sum(l["ytd_amount"] for l in tax_lines))
+    total_deductions_ytd = ytd_totals.get("deduction", 0.0) + ytd_totals.get("tax", 0.0)         if ytd_totals else sum(l["ytd_amount"] for l in deduction_lines)
 
     def rows_html(rows: list[dict]) -> str:
         if not rows:
@@ -146,6 +149,34 @@ def build_payslip_placeholders(slip_detail: dict, company) -> dict[str, str]:
         f"<td style=\"padding:3px 8px;text-align:right;color:#555555\">{inr(reimbursements_total)}</td></tr>"
         "</table></div>"
     ) if reimbursements else ""
+
+    # Employer contributions (benefit-type lines, e.g. employer PF): shown
+    # as "not deducted from your pay" -- never part of gross or deductions.
+    employer_lines = [l for l in lines if l["component_type"] == "benefit"]
+    employer_total = sum(l["amount"] for l in employer_lines)
+    employer_contributions_section = (
+        "<div class=\"payslip-employer no-break\" style=\"margin:14px 0 4px;font-size:12px\">"
+        "<table style=\"width:100%;border-collapse:collapse\">"
+        "<tr><th style=\"background:#f4f5f6;text-align:left;font-weight:700;padding:7px 8px;border-bottom:1px solid #dddddd\">"
+        "Employer contributions (not deducted from your pay)</th>"
+        "<th style=\"background:#f4f5f6;text-align:right;font-weight:700;padding:7px 8px;border-bottom:1px solid #dddddd\">This month</th></tr>"
+        + "".join(
+            f"<tr><td style=\"{cell}\">{tr.html.escape(r['name'])}</td>"
+            f"<td style=\"{cell}text-align:right\">{r['amount']:,.2f}</td></tr>"
+            for r in employer_lines
+        )
+        + f"<tr><td style=\"padding:8px 8px 6px;font-weight:700;border-top:1px solid #b9b9b9\">Cost to company this month</td>"
+        f"<td style=\"padding:8px 8px 6px;font-weight:700;border-top:1px solid #b9b9b9;text-align:right\">"
+        f"{float(slip.gross_pay) + employer_total:,.2f}</td></tr>"
+        "</table></div>"
+    ) if employer_lines else ""
+    days_in_month = calendar.monthrange(run.period_year, run.period_month)[1] if run else None
+
+    def masked(value: str | None, keep: int = 4) -> str:
+        value = (value or "").strip()
+        if not value:
+            return "—"
+        return "•" * max(0, len(value) - keep) + value[-keep:]
 
     address_parts = [
         getattr(company, "address_line1", None),
@@ -230,7 +261,7 @@ def build_payslip_placeholders(slip_detail: dict, company) -> dict[str, str]:
         # value (e.g. "20.5") in full -- same convention paid_days below
         # already used, just not applied to these two yet.
         "working_days": f"{float(slip.working_days):g}",
-        "lop_days": f"{float(slip.lop_days):g}",
+        "lop_days": f"{float(slip.lop_days) + lop_leave:g}",
         # Real computed value (working_days - lop_days), not a duplicate of
         # working_days -- the days actually paid for.
         "paid_days": f"{paid_days:g}",
@@ -267,6 +298,22 @@ def build_payslip_placeholders(slip_detail: dict, company) -> dict[str, str]:
         # (aliases of total_payable, named the way payslip designs say it).
         "take_home_pay": f"{total_payable:,.2f}",
         "take_home_pay_in_words": tr.amount_in_words(total_payable),
+        # Payroll redesign: Code on Wages Form V fields + employer block.
+        "uan": (getattr(employee, "uan", None) if employee else None) or "—",
+        "uan_masked": masked(getattr(employee, "uan", None) if employee else None),
+        "pan": (getattr(employee, "pan", None) if employee else None) or "—",
+        "pan_masked": masked(getattr(employee, "pan", None) if employee else None),
+        "esi_number": (getattr(employee, "esi_number", None) if employee else None) or "—",
+        "bank_account_masked": masked(employee.bank_account_no if employee else None),
+        "tax_regime": ((getattr(employee, "tax_regime", None) or "new").title() + " regime") if employee else "—",
+        "days_in_month": str(days_in_month) if days_in_month else "—",
+        "payable_days": f"{paid_days:g}",
+        "employer_contributions_rows": rows_html(employer_lines) if employer_lines else "",
+        "employer_contributions_total": f"{employer_total:,.2f}",
+        "employer_contributions_section": employer_contributions_section,
+        "cost_to_company": f"{float(slip.gross_pay) + employer_total:,.2f}",
+        # Filled only by the template preview's "leave balance" option.
+        "leave_balance_section": "",
     }
 
 
@@ -327,5 +374,6 @@ def render_payslip_html(html_body: str, css_styles: str, placeholders: dict[str,
         verbatim_keys=(
             "earnings_rows", "deductions_rows", "earnings_rows_ytd", "deductions_rows_ytd",
             "reimbursement_rows", "reimbursement_section",
+            "employer_contributions_rows", "employer_contributions_section", "leave_balance_section",
         ),
     )

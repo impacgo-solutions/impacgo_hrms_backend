@@ -3,12 +3,13 @@ import datetime
 import uuid
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from typing import Annotated
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from .. import crud, models, schemas
+from .. import crud, models, schemas, soft_delete
 from ..database import get_db
 from ..deps import get_current_user, require_permission
 from ..storage import delete_uploaded_file, save_uploaded_file
@@ -555,6 +556,7 @@ def set_branch_employees(
 @router.delete("/branches/{branch_id}", status_code=204)
 def delete_branch(
     branch_id: uuid.UUID,
+    reason: Annotated[str | None, Query(max_length=500)] = None,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(require_permission("org_structure_config")),
 ):
@@ -570,8 +572,9 @@ def delete_branch(
         raise HTTPException(status_code=409, detail=f"Can't delete '{branch.name}': it is the company's only branch.")
     _refuse_if_linked(db, branch.company_id, "branch_id", branch.id, f"branch '{branch.name}'")
     branch.is_active = False
-    crud.create_audit_log(db, branch.company_id, current_user.id, "delete", "branch", branch.id,
-                          changes={"name": branch.name})
+    soft_delete.mark_deleted(db, branch, reason, current_user.id)
+    crud.create_audit_log(db, branch.company_id, current_user.id, "soft_delete", "branch", branch.id,
+                          changes={"name": branch.name, "reason": reason})
     db.commit()
 
 
@@ -750,6 +753,7 @@ def set_business_unit_departments(
 @router.delete("/business-units/{business_unit_id}", status_code=204)
 def delete_business_unit(
     business_unit_id: uuid.UUID,
+    reason: Annotated[str | None, Query(max_length=500)] = None,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(require_permission("org_structure_config")),
 ):
@@ -761,8 +765,9 @@ def delete_business_unit(
         raise HTTPException(status_code=404, detail="Business unit not found")
     _refuse_if_linked(db, unit.company_id, "business_unit_id", unit.id, f"business unit '{unit.name}'")
     unit.is_active = False
-    crud.create_audit_log(db, unit.company_id, current_user.id, "delete", "business_unit", unit.id,
-                          changes={"name": unit.name})
+    soft_delete.mark_deleted(db, unit, reason, current_user.id)
+    crud.create_audit_log(db, unit.company_id, current_user.id, "soft_delete", "business_unit", unit.id,
+                          changes={"name": unit.name, "reason": reason})
     db.commit()
 
 
@@ -934,6 +939,7 @@ def update_department(
 @router.delete("/departments/{department_id}", status_code=204)
 def delete_department(
     department_id: uuid.UUID,
+    reason: Annotated[str | None, Query(max_length=500)] = None,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(require_permission("org_structure_config")),
 ):
@@ -944,10 +950,13 @@ def delete_department(
         raise HTTPException(status_code=404, detail="Department not found")
     _refuse_if_linked(db, department.company_id, "department_id", department.id, f"department '{department.name}'")
     department.is_active = False
-    for sub in db.scalars(select(models.SubDepartment).where(models.SubDepartment.department_id == department.id)):
+    soft_delete.mark_deleted(db, department, reason, current_user.id)
+    for sub in db.scalars(select(models.SubDepartment).where(
+            models.SubDepartment.department_id == department.id, models.SubDepartment.deleted_at.is_(None))):
         sub.is_active = False
-    crud.create_audit_log(db, department.company_id, current_user.id, "delete", "department", department.id,
-                          changes={"name": department.name})
+        sub.deleted_at, sub.deleted_by, sub.delete_reason = department.deleted_at, current_user.id, department.delete_reason
+    crud.create_audit_log(db, department.company_id, current_user.id, "soft_delete", "department", department.id,
+                          changes={"name": department.name, "reason": reason})
     db.commit()
 
 

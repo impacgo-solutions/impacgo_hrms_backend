@@ -182,12 +182,12 @@ class LearningDocumentTests(unittest.TestCase):
         self.assertEqual((out["version"], out["file_type"], out["file_name"]), (2, "Word", "handbook-2026.docx"))
         self.assertFalse(old_path.exists(), "replaced file removed from storage")
         self.assertTrue(self.path_of(out).is_file())
-        # Owner (HR/Admin) deletes -> gone everywhere, file removed, history kept.
+        # Owner (HR/Admin) deletes -> gone everywhere (soft delete: file kept), history kept.
         api.delete_document(doc["id"], db=self.db, current_user=self.owner)
         self.assertNotIn(doc["id"], [i["id"] for i in self.listing()["items"]])
         self.status_of(404, api.get_document, doc["id"], db=self.db, current_user=self.uploader)
         self.status_of(404, api.download_document, doc["id"], download=True, db=self.db, current_user=self.uploader)
-        self.assertFalse(self.path_of(out).exists())
+        self.assertTrue(self.path_of(out).exists(), "soft delete keeps the stored file")
         self.assertEqual(media_access.authorize(self.db, self.other, out["file_url"].removeprefix("/media/")),
                          media_access.NOT_FOUND)
         hist = api.upload_history(document_id=doc["id"], limit=50, offset=0, db=self.db, current_user=self.other)

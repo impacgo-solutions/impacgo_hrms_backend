@@ -102,6 +102,89 @@ class FnfTests(unittest.TestCase):
         return api.save_fnf(self.exit.id, schemas.FnfSaveRequest(lines=lines, notes=notes),
                             db=self.db, current_user=user or self.owner)
 
+    # ── list paging, status filter, server counts ─────────────────────────
+    def _walk(self, handler, limit, **kw):
+        from fastapi import Response
+
+        from app.deps import ListPage
+
+        seen, cursor = [], None
+        for _ in range(500):
+            resp = Response()
+            seen += handler(page=ListPage(limit=limit, offset=0), db=self.db, current_user=self.owner,
+                            cursor=cursor, response=resp, **kw)
+            cursor = resp.headers.get("x-next-cursor")
+            if cursor is None:
+                break
+        return seen
+
+    def test_settlement_list_pages_filters_and_counts(self):
+        from app.deps import ListPage
+
+        self._save()  # self.exit -> draft
+        everything = api.list_fnf_settlements(page=ListPage(limit=500, offset=0), db=self.db,
+                                              current_user=self.owner, status=None, cursor=None)
+        if len(everything) >= 500:
+            self.skipTest("too many exits to compare against one page")
+        paged = self._walk(api.list_fnf_settlements, 2, status=None)
+        self.assertEqual([r.exit_request_id for r in paged], [r.exit_request_id for r in everything])
+        counts = api.count_fnf_settlements(db=self.db, current_user=self.owner)
+        self.assertEqual(counts["all"], len(everything))
+        for status in ("none", "draft", "approved", "paid"):
+            rows = self._walk(api.list_fnf_settlements, 3, status=status)
+            self.assertTrue(all(r.fnf_status == status for r in rows), status)
+            self.assertEqual(len(rows), counts[status], status)
+            self.assertEqual(len(rows), sum(1 for r in everything if r.fnf_status == status), status)
+        self.assertIn(self.exit.id, {r.exit_request_id for r in self._walk(api.list_fnf_settlements, 2,
+                                                                           status="draft")})
+        with self.assertRaises(HTTPException) as ctx:
+            api.list_fnf_settlements(page=ListPage(limit=2, offset=0), db=self.db, current_user=self.owner,
+                                     status="bogus", cursor=None)
+        self.assertEqual(ctx.exception.status_code, 422)
+        with self.assertRaises(HTTPException) as ctx:
+            api.list_fnf_settlements(page=ListPage(limit=2, offset=0), db=self.db, current_user=self.owner,
+                                     status=None, cursor="not-a-cursor")
+        self.assertEqual(ctx.exception.status_code, 400)
+
+    def test_exit_letter_requests_page_and_filter_by_employee(self):
+        from app.deps import ListPage
+
+        everything = letters_api.list_exit_letter_requests(page=ListPage(limit=500, offset=0), db=self.db,
+                                                           current_user=self.owner, employee_id=None, cursor=None)
+        if len(everything) >= 500:
+            self.skipTest("too many exits to compare against one page")
+        paged = self._walk(letters_api.list_exit_letter_requests, 2, employee_id=None)
+        self.assertEqual([r.exit_request_id for r in paged], [r.exit_request_id for r in everything])
+        mine = letters_api.list_exit_letter_requests(page=ListPage(limit=500, offset=0), db=self.db,
+                                                     current_user=self.owner, employee_id=self.exit.employee_id,
+                                                     cursor=None)
+        self.assertIn(self.exit.id, {r.exit_request_id for r in mine})
+        self.assertTrue(all(r.employee_id == self.exit.employee_id for r in mine))
+
+        # eligible_for: the SQL filter matches the per-row eligibility exactly,
+        # and limit=1 is the newest eligible exit.
+        self._save()  # a draft settlement: not yet eligible for the statement
+        everything = letters_api.list_exit_letter_requests(page=ListPage(limit=500, offset=0), db=self.db,
+                                                           current_user=self.owner, employee_id=None, cursor=None)
+        for letter_type in crud.EXIT_LETTER_TYPES:
+            expected = [r.exit_request_id for r in everything if r.eligibility[letter_type]["eligible"]]
+            got = letters_api.list_exit_letter_requests(page=ListPage(limit=500, offset=0), db=self.db,
+                                                        current_user=self.owner, employee_id=None, cursor=None,
+                                                        eligible_for=letter_type)
+            self.assertEqual([r.exit_request_id for r in got], expected, letter_type)
+            newest = letters_api.list_exit_letter_requests(page=ListPage(limit=1, offset=0), db=self.db,
+                                                           current_user=self.owner, employee_id=None, cursor=None,
+                                                           eligible_for=letter_type)
+            self.assertEqual([r.exit_request_id for r in newest], expected[:1], letter_type)
+        self.assertNotIn(self.exit.id, [r.exit_request_id for r in letters_api.list_exit_letter_requests(
+            page=ListPage(limit=500, offset=0), db=self.db, current_user=self.owner, employee_id=None,
+            cursor=None, eligible_for="fnf_statement")])
+        with self.assertRaises(HTTPException) as ctx:
+            letters_api.list_exit_letter_requests(page=ListPage(limit=1, offset=0), db=self.db,
+                                                  current_user=self.owner, employee_id=None, cursor=None,
+                                                  eligible_for="bogus")
+        self.assertEqual(ctx.exception.status_code, 422)
+
     # ── workflow ──────────────────────────────────────────────────────────
     def test_prepare_approve_pay_flow(self):
         out = api.get_fnf(self.exit.id, db=self.db, current_user=self.owner)

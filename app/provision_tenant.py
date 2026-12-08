@@ -46,7 +46,7 @@ import uuid
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
-from . import crud, models, schemas
+from . import crud, models, schemas, soft_delete
 from .database import engine, set_session_tenant_slug
 
 RESERVED_SLUGS = {"_template", "public", "information_schema"}
@@ -203,7 +203,10 @@ def _apply_config_template(conn, tenant_slug: str, company_id: uuid.UUID) -> dic
             continue  # module not enabled for this tenant
         cols = conn.execute(text(
             "SELECT column_name FROM information_schema.columns "
-            "WHERE table_schema = :s AND table_name = :t ORDER BY ordinal_position"
+            "WHERE table_schema = :s AND table_name = :t "
+            # only columns _template has too (soft-delete columns are added to the tenant alone)
+            "AND column_name IN (SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema = '_template' AND table_name = :t) ORDER BY ordinal_position"
         ), {"s": tenant_slug, "t": table}).scalars().all()
         child = _CONFIG_CHILD_KEYS.get(table)
         if child:
@@ -402,6 +405,7 @@ def provision_tenant(
             print(f"[2/6] Cloning _template tables into schema '{tenant_slug}' (modules: {modules}) ...")
             _clone_template_schema(conn, tenant_slug, modules)
             fk_count = _copy_template_foreign_keys(conn, tenant_slug)
+            soft_delete.apply_to_schema(conn, tenant_slug)  # deleted_at/by/reason (shared _template stays untouched)
             print(f"      {fk_count} foreign key(s) copied from _template")
             conn.execute(text(f'SET LOCAL search_path TO "{tenant_slug}", public'))
 
@@ -474,6 +478,7 @@ def provision_tenant(
             db.flush()
             owner_login = employee.work_email
             _verify_against_template(conn, tenant_slug)
+            soft_delete.make_uniques_partial(conn, tenant_slug)  # after the verify, which compares with _template
             if "hcm" in modules:
                 # HRMS tenants: "needs admin password reset" flag
                 # (db/add_password_reset_required.sql -- same columns).

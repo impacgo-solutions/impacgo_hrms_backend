@@ -28,7 +28,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from . import crud, models, template_designs
+from . import crud, currencies, models, template_designs
 from . import offer_letter_html_renderer as olr
 from . import template_rendering as tr
 
@@ -43,6 +43,7 @@ INTERN_PLACEHOLDERS: dict[str, str] = {
     "intern_phone": "Intern's mobile number",
     "college": "College / qualification (from the candidate profile)",
     "internship_title": "Internship role, e.g. Full Stack Development Intern",
+    "designation": "Designation shown in the terms table (the offer's designation)",
     "internship_start_date": "Start date (the offer's joining date), e.g. 1 June 2026",
     "internship_end_date": "End date, e.g. 30 June 2026",
     "internship_duration": "Duration, e.g. one-month / 3-month / 45-day",
@@ -142,6 +143,16 @@ _LEGACY_HTML = (
 DEFAULT_HTML = template_designs.INTERN_OFFER_LAYOUT
 DEFAULT_CSS = template_designs.theme_css("classic")
 
+# The layout before the Designation row and the email-based acceptance line (kept so an unedited
+# company copy is upgraded to the current one -- see ensure_default_template).
+_PREV_HTML = DEFAULT_HTML.replace(
+    '<tr><td class="k">Designation</td><td>{{designation}}</td></tr>', "").replace(
+    '<div class="doc-accept"><strong>Acceptance</strong><br />To accept this internship offer, please reply to this '
+    'email confirming your acceptance of the terms and conditions mentioned above.</div>',
+    '<div class="doc-accept"><strong>Acceptance</strong><br />I, {{intern_name}}, accept this internship offer on '
+    'the terms stated above.<div class="row"><div>Signature: ____________________</div>'
+    '<div>Date: ____________________</div></div></div>')
+
 # -- CRUD (same generic helpers as the standard Offer Letter) ----------------
 
 def list_templates(db: Session, company_id: uuid.UUID) -> list:
@@ -186,8 +197,8 @@ def update(db: Session, company_id: uuid.UUID, template_id: uuid.UUID, *, name: 
     return row
 
 
-def delete(db: Session, company_id: uuid.UUID, template_id: uuid.UUID) -> None:
-    crud._delete_html_template(db, MODEL, company_id, template_id)
+def delete(db: Session, company_id: uuid.UUID, template_id: uuid.UUID, reason: str | None = None) -> None:
+    crud._delete_html_template(db, MODEL, company_id, template_id, reason=reason)
 
 
 def activate(db: Session, company_id: uuid.UUID, template_id: uuid.UUID):
@@ -203,6 +214,8 @@ def ensure_default_template(db: Session, company_id: uuid.UUID) -> None:
         # to the current one (logo letterhead, print margins).
         if row.html_body == _LEGACY_HTML and (row.css_styles or "") == _LEGACY_CSS:
             row.html_body, row.css_styles = DEFAULT_HTML, DEFAULT_CSS
+        elif row.html_body == _PREV_HTML and (row.css_styles or "") in (DEFAULT_CSS, *template_designs.PREVIOUS_THEME_CSS):
+            row.html_body, row.css_styles = DEFAULT_HTML, DEFAULT_CSS  # Designation row + email acceptance
         elif row.html_body == DEFAULT_HTML and (row.css_styles or "") in template_designs.PREVIOUS_THEME_CSS:
             row.css_styles = DEFAULT_CSS
     if rows:
@@ -328,7 +341,8 @@ def build_placeholders(db: Session, detail: dict, company) -> dict[str, str]:
         "internship_end_date": _long(end),
         "internship_duration": duration,
         "internship_mode": mode or "—",
-        "stipend": f"₹{annual / 12:,.2f} per month" if annual > 0 else "Unpaid",
+        "stipend": (f"{offer.fixed_stipend} per month (fixed)" if getattr(offer, "fixed_stipend", None)
+                    else f"₹{annual / 12:,.2f} per month" if annual > 0 else "Unpaid"),
         "letter_date": _ordinal(getattr(offer, "offer_date", None) or datetime.date.today()),
         "company_legal_name": _clean(getattr(company, "legal_name", None)) or _clean(company.name) or "—",
         "company_cin": template_designs.company_values(company)["company_cin"],
@@ -364,7 +378,13 @@ def list_interns(db: Session, company_id: uuid.UUID) -> list[models.Employee]:
         .where(models.Employee.company_id == company_id, models.Employee.is_active.is_(True))
         .order_by(models.Employee.first_name, models.Employee.last_name)
     ).all()
-    return [e for e in rows if is_intern_type(e.employment_type)]
+    return [e for e in rows if is_intern_type(e.employment_type) or has_fixed_stipend(e)]
+
+
+def has_fixed_stipend(e: models.Employee) -> bool:
+    """A Freelancer with the optional fixed monthly stipend switched on."""
+    return bool(crud.is_freelancer(e) and getattr(e, "freelancer_stipend_enabled", False)
+                and getattr(e, "freelancer_stipend_monthly", None))
 
 
 def employee_label(e: models.Employee) -> str:
@@ -399,7 +419,12 @@ def employee_offer_detail(db: Session, employee: models.Employee, *, intern: boo
         ctc = float(rate) * 12 if rate is not None and unit == "monthly" else None
     else:
         ctc = float(employee.annual_ctc) if getattr(employee, "annual_ctc", None) else None
+    fixed_stipend = None
+    if has_fixed_stipend(employee):
+        fixed_stipend = currencies.format_amount(float(employee.freelancer_stipend_monthly),
+                                                 crud.employee_rate_currency(db, employee))
     offer = NS(
+        fixed_stipend=fixed_stipend,
         offered_ctc=ctc, status="accepted", employment_type=etype, designation=title,
         work_mode=_clean(employee.work_mode), probation_months=None, notice_period_days=None,
         working_hours=None, expiry_date=None, benefits=None, salary_breakup=None, terms=None,

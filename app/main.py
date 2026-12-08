@@ -12,7 +12,7 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from sqlalchemy.orm import Session
 
-from . import auth_state, database, deps, media_access, models, security, ws_manager
+from . import auth_state, database, deps, media_access, models, security, thumbnails, ws_manager
 from .config import settings
 from .database import get_db
 from .middleware.cache_headers import CacheHeaderMiddleware
@@ -48,6 +48,7 @@ from .routers import (
     appointment_letters as appointment_letters_router,
     fnf,
     freelancer_onboarding,
+    freelancer_offboarding as freelancer_offboarding_router,
     template_designs as template_designs_router,
     overtime_settings,
     compliance as compliance_router,
@@ -63,6 +64,7 @@ from .routers import (
     notification_settings as notification_settings_router,
     organization,
     payroll,
+    payroll_workspace as payroll_workspace_router,
     performance,
     permissions,
     projects,
@@ -150,6 +152,16 @@ async def _start_email_outbox() -> None:
     from . import email_service
 
     email_service.start_outbox()
+
+
+@app.on_event("startup")
+async def _start_report_export_sweeper() -> None:
+    """Background report exports (app/report_export_jobs.py): re-dispatches
+    queued jobs and recovers 'running' ones a stopped process left behind;
+    deletes expired export files."""
+    from . import report_export_jobs
+
+    report_export_jobs.start_sweeper()
 
 
 @app.on_event("startup")
@@ -289,6 +301,10 @@ app.add_middleware(
 from .middleware.security_headers import SecurityHeadersMiddleware  # noqa: E402
 
 app.add_middleware(SecurityHeadersMiddleware)
+# PERF-MON: outermost, so the timing covers every other middleware too.
+from .middleware.perf_monitor import PerfMonitorMiddleware  # noqa: E402
+
+app.add_middleware(PerfMonitorMiddleware, settings=settings)
 
 # Backs uploaded leave-request attachments (e.g. medical certificates) --
 # served back at the file_url core.attachments rows store, see storage.py.
@@ -335,6 +351,7 @@ def serve_uploaded_file(
     file_path: str,
     request: Request,
     t: str | None = None,
+    size: str | None = None,
     db: Session = Depends(get_db),
 ) -> FileResponse:
     """Hand-rolled replacement for `app.mount("/media", StaticFiles(...))` --
@@ -365,6 +382,15 @@ def serve_uploaded_file(
     long_candidate = winlong_path(candidate)
     if not long_candidate.is_file():
         raise HTTPException(status_code=404, detail="Not Found")
+    if size == "thumb":
+        # PERF s5: `?size=thumb` -> the small cached WebP thumbnail of an
+        # image (generated now if missing), after the SAME checks as above
+        # (the signed token stays bound to the original's path). Not an
+        # image / generation failed -> the original. Any other size -> original.
+        thumb = thumbnails.ensure_thumbnail(rel_path, root)
+        if thumb is not None:
+            return FileResponse(thumb, media_type=thumbnails.THUMB_MEDIA_TYPE,
+                                headers=media_access.MEDIA_RESPONSE_HEADERS)
     return FileResponse(long_candidate, headers=media_access.MEDIA_RESPONSE_HEADERS)
 
 
@@ -373,11 +399,15 @@ app.include_router(roles.router)
 app.include_router(permissions.router)
 app.include_router(designations.router)
 app.include_router(bands.router)
+from .routers import soft_delete as soft_delete_router  # noqa: E402
+
+app.include_router(soft_delete_router.router)
 app.include_router(organization.router)
 app.include_router(employees.router)
 app.include_router(attendance.router)
 app.include_router(leave.router)
 app.include_router(payroll.router)
+app.include_router(payroll_workspace_router.router)
 app.include_router(recruitment.router)
 app.include_router(performance.router)
 app.include_router(learning.router)
@@ -413,6 +443,7 @@ app.include_router(exit_letters.router)
 app.include_router(appointment_letters_router.router)
 app.include_router(fnf.router)
 app.include_router(freelancer_onboarding.router)
+app.include_router(freelancer_offboarding_router.router)
 app.include_router(template_designs_router.router)
 app.include_router(overtime_settings.router)
 app.include_router(compliance_router.router)

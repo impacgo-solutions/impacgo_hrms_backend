@@ -17,12 +17,13 @@ from __future__ import annotations
 import datetime
 import uuid
 
+from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from .. import agreements, crud, currencies, models, template_rendering
+from .. import agreements, crud, currencies, models, soft_delete, template_rendering
 from .. import employee_validation as ev
 from ..database import get_db
 from ..deps import get_current_user, require_hr_documents, require_people_access_or_self, require_permission
@@ -292,6 +293,7 @@ def activate_agreement_template(
 @router.delete("/agreement-templates/{template_id}", status_code=204)
 def delete_agreement_template(
     template_id: uuid.UUID,
+    reason: Annotated[str | None, Query(max_length=500)] = None,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(require_hr_documents),
 ):
@@ -302,8 +304,9 @@ def delete_agreement_template(
         raise HTTPException(status_code=409, detail="Activate another template of this type before deleting this one.")
     if agreements.acceptance_count(db, t.id):
         raise HTTPException(status_code=409, detail="This template has been accepted by employees and is kept as a record.")
-    db.delete(t)
-    crud.create_audit_log(db, current_user.company_id, current_user.id, "delete", "agreement_template", template_id)
+    soft_delete.mark_deleted(db, t, reason, current_user.id)
+    crud.create_audit_log(db, current_user.company_id, current_user.id, "soft_delete", "agreement_template", template_id,
+                          changes={"reason": reason})
     db.commit()
 
 
@@ -455,4 +458,84 @@ def acceptance_html(
         raise HTTPException(status_code=404, detail="Not found")
     if a.employee_id != current_user.employee_id:
         require_hr_documents(current_user, db)
+    return RenderedOut(rendered_html=a.rendered_html or "")
+
+
+# -- Administration > Agreement acceptance (tracking + audit history) ---------------
+
+class TrackingRowOut(BaseModel):
+    employee_id: uuid.UUID
+    employee_name: str
+    employee_code: str | None = None
+    company_name: str
+    is_active: bool = True
+    status: str  # accepted | pending | outdated
+    agreement_name: str | None = None
+    agreement_version: int | None = None
+    accepted_at: datetime.datetime | None = None
+    acceptance_id: uuid.UUID | None = None
+    acceptance_count: int = 0
+
+
+class TrackingOut(BaseModel):
+    agreement: dict | None = None
+    counts: dict
+    total: int
+    items: list[TrackingRowOut]
+
+
+class HistoryRowOut(BaseModel):
+    id: uuid.UUID
+    doc_type_label: str
+    template_name: str
+    template_version: int
+    accepted_at: datetime.datetime
+    ip_address: str | None = None
+    user_agent: str | None = None
+
+
+@router.get("/admin/agreement-acceptances", response_model=TrackingOut)
+def agreement_tracking(
+    q: Annotated[str | None, Query(max_length=100)] = None,
+    status: Annotated[str | None, Query(pattern="^(accepted|pending|outdated)$")] = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_hr_documents),
+):
+    """Freelancers and their acceptance of the company's Freelancer Services Agreement."""
+    data = agreements.tracking(db, current_user.company_id, q, status)
+    db.commit()  # the agreement may have been added the first time it is needed
+    return {**data, "items": data["items"][offset:offset + limit]}
+
+
+@router.get("/admin/agreement-acceptances/employees/{employee_id}/history", response_model=list[HistoryRowOut])
+def agreement_history(
+    employee_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_hr_documents),
+):
+    """Every acceptance this person has ever recorded, newest first (rows are never changed or deleted)."""
+    employee = db.get(models.Employee, employee_id)
+    if employee is None or employee.company_id != current_user.company_id:
+        raise HTTPException(status_code=404, detail="Employee not found")
+    return [HistoryRowOut(
+        id=a.id, doc_type_label=agreements.DOC_TYPES.get(a.doc_type, a.doc_type), template_name=a.template_name,
+        template_version=a.template_version, accepted_at=a.accepted_at, ip_address=a.ip_address,
+        user_agent=a.user_agent) for a in agreements.acceptances_for(db, employee_id)]
+
+
+@router.get("/admin/agreement-acceptances/{acceptance_id}/html", response_model=RenderedOut)
+def agreement_acceptance_view(
+    acceptance_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_hr_documents),
+):
+    """The exact agreement text a Freelancer accepted. Viewing is itself recorded in the audit log."""
+    a = db.get(models.AgreementAcceptance, acceptance_id)
+    if a is None or a.company_id != current_user.company_id:
+        raise HTTPException(status_code=404, detail="Not found")
+    crud.create_audit_log(db, current_user.company_id, current_user.id, "view", "agreement_acceptance", a.id,
+                          changes={"employee_id": str(a.employee_id), "version": a.template_version})
+    db.commit()
     return RenderedOut(rendered_html=a.rendered_html or "")

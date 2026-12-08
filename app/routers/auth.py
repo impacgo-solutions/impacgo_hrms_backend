@@ -175,7 +175,7 @@ def _complete_sign_in(
     if auth_state.has_token_version(db):
         token_version = int(
             db.execute(
-                text("SELECT token_version FROM public.users WHERE id = :id"), {"id": public_user.id}
+                text("SELECT token_version FROM public.users WHERE id = :id AND deleted_at IS NULL"), {"id": public_user.id}
             ).scalar()
             or 0
         )
@@ -207,6 +207,7 @@ def _complete_sign_in(
 
 
 _SSO_INVALID = "Invalid or expired sign-in link"
+_SSO_UNAVAILABLE = "Sign-in is temporarily unavailable. Please try again shortly."
 
 
 @router.post("/sso", response_model=schemas.LoginResponse)
@@ -232,8 +233,10 @@ def sso_login(payload: schemas.SsoRequest, db: Session = Depends(get_db)):
         db.commit()
     except SQLAlchemyError as exc:
         db.rollback()
-        logger.warning("Portal SSO exchange failed (%s)", type(exc).__name__)
-        raise invalid
+        # A database fault is not a bad code: say so (503), so the page shows "temporarily unavailable"
+        # instead of a misleading "invalid or expired" link. Only the error type is logged.
+        logger.error("Portal SSO exchange failed: database error (%s)", type(exc).__name__)
+        raise HTTPException(status_code=503, detail=_SSO_UNAVAILABLE)
     if row is None:
         raise invalid
     # The shared portal/app access rule (erp_portal migration 004): account, organisation, module, per-user visibility.

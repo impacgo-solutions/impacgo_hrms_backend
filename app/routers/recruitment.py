@@ -1,3 +1,4 @@
+from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy.orm import Session
 
@@ -52,18 +53,44 @@ def _job_opening_out(opening) -> schemas.JobOpeningOut:
     )
 
 
+def _csv(value: str | None) -> list[str] | None:
+    """`status=a,b` -> ["a", "b"]; None/blank -> None (no filter)."""
+    out = [v.strip() for v in value.split(",") if v.strip()] if value else []
+    return out or None
+
+
+def _set_next_cursor(response, limit: int | None, rows: list, cursor_of) -> None:
+    """Keyset paging (Performance & Scalability Guide s2): a full page
+    carries the next page's cursor in X-Next-Cursor; no header = last page.
+    The body stays a plain JSON list for existing callers."""
+    if isinstance(response, Response) and limit is not None and rows and len(rows) == limit:
+        response.headers["X-Next-Cursor"] = cursor_of(rows[-1])
+        response.headers["Access-Control-Expose-Headers"] = "X-Next-Cursor"
+
+
+def _bad_cursor(exc: Exception) -> HTTPException:
+    return HTTPException(status_code=400, detail="Invalid pagination cursor")
+
+
 @router.get("/job-openings", response_model=list[schemas.JobOpeningOut])
 def list_job_openings(
     limit: int | None = Query(default=DEFAULT_LIST_LIMIT, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
+    status: str | None = None,
+    cursor: str | None = None,
+    response: Response = None,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
+    """status: comma-separated raw statuses (open, on_hold, closed)."""
     company = db.get(models.Company, current_user.company_id)
-    return [
-        _job_opening_out(o)
-        for o in crud.list_job_openings(db, company.id, limit=limit, offset=offset)
-    ]
+    try:
+        rows = crud.list_job_openings(db, company.id, limit=limit, offset=offset,
+                                      status=_csv(status), cursor=cursor)
+    except crud.InvalidCursor as exc:
+        raise _bad_cursor(exc) from exc
+    _set_next_cursor(response, limit, rows, lambda o: crud.encode_cursor(o.posted_date.isoformat(), o.id))
+    return [_job_opening_out(o) for o in rows]
 
 
 @router.post(
@@ -181,12 +208,19 @@ def update_candidate_stage(
 def list_offers(
     limit: int | None = Query(default=DEFAULT_LIST_LIMIT, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
+    cursor: str | None = None,
+    response: Response = None,
     db: Session = Depends(get_db),
     # Offers carry candidate compensation (was: any employee).
     current_user: models.User = Depends(require_view_permission("recruitment")),
 ):
     company = db.get(models.Company, current_user.company_id)
-    return crud.list_offers(db, company.id, limit=limit, offset=offset)
+    try:
+        rows = crud.list_offers(db, company.id, limit=limit, offset=offset, cursor=cursor)
+    except crud.InvalidCursor as exc:
+        raise _bad_cursor(exc) from exc
+    _set_next_cursor(response, limit, rows, lambda o: crud.encode_cursor(o["offer_date"].isoformat(), o["id"]))
+    return rows
 
 
 @router.post(
@@ -370,15 +404,17 @@ def update_offer_letter_html_template(
 @router.delete("/offer-letter-templates/{template_id}", status_code=204)
 def delete_offer_letter_html_template(
     template_id: uuid.UUID,
+    reason: Annotated[str | None, Query(max_length=500)] = None,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(_require_recruitment_edit),
 ):
     company = db.get(models.Company, current_user.company_id)
     try:
-        crud.delete_offer_letter_html_template(db, company.id, template_id)
+        crud.delete_offer_letter_html_template(db, company.id, template_id, reason)
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    crud.create_audit_log(db, company.id, current_user.id, "delete", "offer_letter_html_template", template_id)
+    crud.create_audit_log(db, company.id, current_user.id, "soft_delete", "offer_letter_html_template", template_id,
+                          changes={"reason": reason})
     db.commit()
 
 
@@ -502,14 +538,16 @@ def update_intern_offer_letter_template(
 @router.delete("/intern-offer-letter-templates/{template_id}", status_code=204)
 def delete_intern_offer_letter_template(
     template_id: uuid.UUID,
+    reason: Annotated[str | None, Query(max_length=500)] = None,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(_require_recruitment_edit),
 ):
     try:
-        intern_offer_letter.delete(db, current_user.company_id, template_id)
+        intern_offer_letter.delete(db, current_user.company_id, template_id, reason)
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    crud.create_audit_log(db, current_user.company_id, current_user.id, "delete", "intern_offer_letter_template", template_id)
+    crud.create_audit_log(db, current_user.company_id, current_user.id, "soft_delete", "intern_offer_letter_template", template_id,
+                          changes={"reason": reason})
     db.commit()
 
 
@@ -694,10 +732,24 @@ _RESULT_STATUS = {"pass": "Accepted", "fail": "Rejected", None: "Scheduled"}
 def list_interviews(
     limit: int | None = Query(default=DEFAULT_LIST_LIMIT, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
+    cursor: str | None = None,
+    response: Response = None,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
     company = db.get(models.Company, current_user.company_id)
+    try:
+        rows = crud.list_interviews(
+            db, company.id, limit=limit, offset=offset, cursor=cursor,
+            # Without Recruitment access an employee sees only the interviews
+            # they are the interviewer for.
+            interviewer_id=None if _can_view_recruitment(db, current_user) else (
+                current_user.employee_id or uuid.uuid4()
+            ),
+        )
+    except crud.InvalidCursor as exc:
+        raise _bad_cursor(exc) from exc
+    _set_next_cursor(response, limit, rows, lambda i: crud.encode_cursor(crud.interview_sort_key(i), i.id))
     return [
         schemas.InterviewOut(
             id=i.id,
@@ -711,14 +763,7 @@ def list_interviews(
             status=_RESULT_STATUS.get(i.result, "Scheduled"),
             feedback=i.feedback,
         )
-        for i in crud.list_interviews(
-            db, company.id, limit=limit, offset=offset,
-            # Without Recruitment access an employee sees only the interviews
-            # they are the interviewer for.
-            interviewer_id=None if _can_view_recruitment(db, current_user) else (
-                current_user.employee_id or uuid.uuid4()
-            ),
-        )
+        for i in rows
     ]
 
 
@@ -821,21 +866,29 @@ def _hiring_requisition_out(db: Session, requisition) -> schemas.HiringRequisiti
 def list_hiring_requisitions(
     limit: int | None = Query(default=DEFAULT_LIST_LIMIT, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
+    status: str | None = None,
+    cursor: str | None = None,
+    response: Response = None,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
+    """status: comma-separated (pending, approved, rejected, ...). Plain
+    defaults: approval_inbox.py calls this handler directly."""
     company = db.get(models.Company, current_user.company_id)
-    return [
-        _hiring_requisition_out(db, r)
-        for r in crud.list_hiring_requisitions(
+    try:
+        rows = crud.list_hiring_requisitions(
             db, company.id, limit=limit, offset=offset,
+            status=_csv(status), cursor=cursor,
             # Without Recruitment access a manager sees only the requisitions
             # they raised.
             requested_by=None if _can_view_recruitment(db, current_user) else (
                 current_user.employee_id or uuid.uuid4()
             ),
         )
-    ]
+    except crud.InvalidCursor as exc:
+        raise _bad_cursor(exc) from exc
+    _set_next_cursor(response, limit, rows, lambda r: crud.encode_cursor("", r.id))
+    return [_hiring_requisition_out(db, r) for r in rows]
 
 
 @router.post(

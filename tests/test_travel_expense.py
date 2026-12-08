@@ -251,8 +251,10 @@ class TravelExpenseTests(unittest.TestCase):
                     schemas.TravelRequestEdit(**travel_payload(self.worker.id).model_dump(exclude={"employee_id"})),
                     db=self.db, current_user=self.me)
         d2, _ = self.new_trip(save_as_draft=True, itinerary=[leg(days=60)], costing=[])
-        api.delete_travel_request(d2.id, db=self.db, current_user=self.me)
-        self.assertIsNone(self.db.get(models.TravelRequestModel, d2.id))
+        d2_id = d2.id
+        api.delete_travel_request(d2_id, db=self.db, current_user=self.me)
+        self.db.expunge_all()
+        self.assertIsNone(self.db.get(models.TravelRequestModel, d2_id))  # soft deleted: filtered out
 
     def test_only_the_owner_edits_or_deletes(self):
         draft, _ = self.new_trip(save_as_draft=True)

@@ -149,6 +149,49 @@ class ListEndpointTests(unittest.TestCase):
         detail = employees_api.get_lifecycle_event(event_id=transfer.id, db=self.db, current_user=self.owner)
         self.assertEqual((detail["from_branch"]["name"], detail["to_branch"]["name"]), (a.name, b.name))
 
+    def _walk(self, handler, limit, **kw):
+        """Every row of a keyset-paged handler, following X-Next-Cursor."""
+        from fastapi import Response
+
+        seen, cursor = [], None
+        for _ in range(500):
+            resp = Response()
+            rows = handler(limit=limit, offset=0, db=self.db, current_user=self.owner,
+                           cursor=cursor, response=resp, **kw)
+            seen += rows
+            cursor = resp.headers.get("x-next-cursor")
+            if cursor is None:
+                break
+        return seen
+
+    def test_lifecycle_and_exit_lists_page_by_cursor(self):
+        from fastapi import HTTPException
+
+        emp = self.emps[0]
+        made = [crud.record_employee_change(self.db, emp, {"branch_id": a.id}, {"branch_id": b.id}).id
+                for a, b in ((self.branches[0], self.branches[1]), (self.branches[1], self.branches[0]),
+                             (self.branches[0], self.branches[1]))]
+        everything = employees_api.list_lifecycle_events(limit=500, offset=0, db=self.db, current_user=self.owner)
+        if len(everything) >= 500:
+            self.skipTest("too many lifecycle rows to compare against one page")
+        paged = self._walk(employees_api.list_lifecycle_events, 2)
+        self.assertEqual([r.id for r in paged], [r.id for r in everything])  # same rows, same order, no repeats
+        self.assertTrue(set(made) <= {r.id for r in paged})
+        dates = [r.effective_date for r in paged]
+        self.assertEqual(dates, sorted(dates, reverse=True))
+
+        exits = employees_api.list_exit_requests(limit=500, offset=0, db=self.db, current_user=self.owner)
+        if len(exits) < 500:
+            self.assertEqual([r.id for r in self._walk(employees_api.list_exit_requests, 2)], [r.id for r in exits])
+        if exits:
+            one = employees_api.list_exit_requests(limit=500, offset=0, db=self.db, current_user=self.owner,
+                                                   exit_request_id=exits[-1].id)
+            self.assertEqual([r.id for r in one], [exits[-1].id])
+        with self.assertRaises(HTTPException) as ctx:
+            employees_api.list_lifecycle_events(limit=2, offset=0, db=self.db, current_user=self.owner,
+                                                cursor="not-a-cursor")
+        self.assertEqual(ctx.exception.status_code, 400)
+
     def test_no_row_in_the_list_is_blank_when_it_saved_a_change(self):
         emp = self.emps[0]
         crud.record_employee_change(self.db, emp, {"branch_id": self.branches[0].id},

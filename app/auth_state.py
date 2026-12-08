@@ -108,7 +108,7 @@ def is_password_reset_required(db: Session, public_user) -> bool:
     if not has_reset_required_column(db, slug):
         return False
     return bool(db.execute(
-        text(f"SELECT bool_or(password_reset_required) FROM {_quoted(slug)}.core_users WHERE employee_id = :eid"),
+        text(f"SELECT bool_or(password_reset_required) FROM {_quoted(slug)}.core_users WHERE employee_id = :eid AND deleted_at IS NULL"),
         {"eid": public_user.employee_id or public_user.id},
     ).scalar())
 
@@ -229,11 +229,13 @@ def load_auth_state(db: Session, token: "security.TokenData") -> AuthState | Non
         "FROM public.users u LEFT JOIN public.tenants t ON t.slug = u.tenant_slug "
     )
     if token.public_user_id is not None:
-        row = db.execute(text(base + "WHERE u.id = :pid"), {"pid": token.public_user_id}).first()
+        row = db.execute(
+            text(base + "WHERE u.id = :pid AND u.deleted_at IS NULL"), {"pid": token.public_user_id}
+        ).first()
     else:
         row = db.execute(
             text(
-                base + "WHERE u.tenant_slug = :slug AND (u.id = :uid OR u.employee_id = :eid) "
+                base + "WHERE u.tenant_slug = :slug AND (u.id = :uid OR u.employee_id = :eid) AND u.deleted_at IS NULL "
                 "ORDER BY (u.id = :uid) DESC LIMIT 1"
             ),
             {"slug": token.tenant_slug, "uid": token.user_id, "eid": token.employee_id},
@@ -279,8 +281,8 @@ def public_user_id_for_core_user(db: Session, core_user) -> uuid.UUID | None:
     not all, tenants -- otherwise matched by employee_id)."""
     row = db.execute(
         text(
-            "SELECT id FROM public.users WHERE id = :uid OR (employee_id = :eid AND :eid IS NOT NULL) "
-            "ORDER BY (id = :uid) DESC LIMIT 1"
+            "SELECT id FROM public.users WHERE (id = :uid OR (employee_id = :eid AND :eid IS NOT NULL)) "
+            "AND deleted_at IS NULL ORDER BY (id = :uid) DESC LIMIT 1"
         ),
         {"uid": core_user.id, "eid": core_user.employee_id},
     ).first()
@@ -309,7 +311,7 @@ def lockout_remaining_seconds(db: Session, email: str, public_user) -> int:
     now = time.time()
     if has_lockout_columns(db):
         locked_until = db.execute(
-            text("SELECT locked_until FROM public.users WHERE id = :id"),
+            text("SELECT locked_until FROM public.users WHERE id = :id AND deleted_at IS NULL"),
             {"id": public_user.id if public_user is not None else _NO_USER_ID},
         ).scalar()
     if public_user is not None and has_lockout_columns(db):

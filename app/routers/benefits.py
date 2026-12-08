@@ -1,6 +1,7 @@
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException
+from typing import Annotated
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from .. import crud, models, schemas
@@ -170,14 +171,16 @@ def update_benefit_category(
 @router.delete("/benefit-categories/{category_id}", status_code=204)
 def delete_benefit_category(
     category_id: uuid.UUID,
+    reason: Annotated[str | None, Query(max_length=500)] = None,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(require_permission("benefits_admin")),
 ):
     category = _get_owned_category(db, category_id, current_user.company_id)
     crud.create_audit_log(
-        db, current_user.company_id, current_user.id, "delete", "benefit_category", category.id
+        db, current_user.company_id, current_user.id, "soft_delete", "benefit_category", category.id,
+        changes={"reason": reason},
     )
-    crud.delete_benefit_category(db, category)
+    crud.delete_benefit_category(db, category, reason)
     db.commit()
 
 
@@ -235,14 +238,16 @@ def update_benefit_category_item(
 @router.delete("/benefit-category-items/{item_id}", status_code=204)
 def delete_benefit_category_item(
     item_id: uuid.UUID,
+    reason: Annotated[str | None, Query(max_length=500)] = None,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(require_permission("benefits_admin")),
 ):
     item = _get_owned_item(db, item_id, current_user.company_id)
     crud.create_audit_log(
-        db, current_user.company_id, current_user.id, "delete", "benefit_category_item", item.id
+        db, current_user.company_id, current_user.id, "soft_delete", "benefit_category_item", item.id,
+        changes={"reason": reason},
     )
-    crud.delete_benefit_category_item(db, item)
+    crud.delete_benefit_category_item(db, item, reason)
     db.commit()
 
 

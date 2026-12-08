@@ -29,7 +29,10 @@ from app.routers import leave as leave_api  # noqa: E402
 from app.routers import leave_withdrawals as api  # noqa: E402
 
 TENANT = os.environ.get("LEAVE_TEST_TENANT", "impacgo-solutions")
-DAY = datetime.date(2026, 11, 18)  # Wednesday, future
+# A Wednesday at least three weeks ahead -- a fixed date goes stale and the
+# "leave has already started" rule then refuses every withdrawal.
+_today = datetime.date.today()
+DAY = _today + datetime.timedelta(days=21 + (2 - _today.weekday()) % 7)
 
 
 class LeaveWithdrawalTests(unittest.TestCase):
@@ -165,6 +168,48 @@ class LeaveWithdrawalTests(unittest.TestCase):
         # the employee is told; the manager gets a notice
         self.assertTrue(self.db.scalars(select(models.Notification).where(
             models.Notification.user_id == self.user.id, models.Notification.entity_id == w.id)).all())
+
+    def test_withdrawal_list_slices_and_cursor_paging(self):
+        from fastapi import Response
+
+        made = []
+        for k in range(3):  # untouched pending leave -> withdrawn at once (approved withdrawal)
+            day = DAY + datetime.timedelta(days=7 * k)
+            out = leave_api.create_leave_request(schemas.LeaveRequestCreate(
+                employee_id=self.emp.id, leave_type_name=self.lt.name, from_date=day, to_date=day, days=1),
+                db=self.db, current_user=self.user)
+            made.append(self.withdraw(self.db.get(models.LeaveRequest, out.id)).id)
+        made.reverse()  # newest requested first
+
+        def page(cursor=None):
+            resp = Response()
+            rows = api.list_leave_withdrawals(status=None, limit=1, offset=0, db=self.db, current_user=self.user,
+                                              employee_id=self.emp.id, cursor=cursor, response=resp)
+            return rows, resp.headers.get("x-next-cursor")
+
+        seen, cursor = [], None
+        for _ in range(500):
+            rows, cursor = page(cursor)
+            seen += [r.id for r in rows]
+            if cursor is None:
+                break
+        self.assertEqual([i for i in seen if i in made], made)
+        self.assertEqual(len(seen), len(set(seen)))
+        # Deep-link lookup by id: exactly that row; still visibility-scoped.
+        one = api.list_leave_withdrawals(status=None, limit=1, offset=0, db=self.db, current_user=self.user,
+                                         id=made[-1])
+        self.assertEqual([w.id for w in one], [made[-1]])
+        self.assertEqual(api.list_leave_withdrawals(status="pending", limit=1, offset=0, db=self.db,
+                                                    current_user=self.user, id=made[-1]), [])
+        # Direct (inbox) call without the new params still returns everything visible.
+        everything = api.list_leave_withdrawals(status=None, limit=None, offset=0, db=self.db, current_user=self.user)
+        self.assertTrue(set(made) <= {w.id for w in everything})
+        self.assertEqual([], [w for w in api.list_leave_withdrawals(
+            status="pending", limit=None, offset=0, db=self.db, current_user=self.user,
+            employee_id=self.emp.id) if w.id in made])
+        with self.assertRaises(HTTPException) as ctx:
+            page("not-a-cursor")
+        self.assertEqual(ctx.exception.status_code, 400)
 
     def emails(self, wid, kind):
         return self.db.scalars(select(models.EmailLog).where(

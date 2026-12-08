@@ -1,13 +1,14 @@
 import calendar
+from typing import Annotated
 import logging
 import uuid
 from datetime import date, datetime, timedelta, timezone
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
-from .. import crud, form_config, models, notification_settings, overtime, schemas, work_rules
+from .. import crud, form_config, models, notification_settings, overtime, schemas, work_rules, soft_delete
 from ..database import get_db
 from ..deps import DEFAULT_LIST_LIMIT, get_current_user, require_module_enabled
 from ..storage import save_uploaded_file
@@ -128,6 +129,91 @@ def _only_employee(current_user: models.User, visible_ids, employee_id: uuid.UUI
     return [employee_id] if allowed else []
 
 
+def _id_list(raw: str | None) -> list[uuid.UUID] | None:
+    """Comma-separated employee ids (?employee_ids=a,b) -> list; 422 on a
+    malformed id."""
+    if raw is None or not raw.strip():
+        return None
+    try:
+        return [uuid.UUID(v.strip()) for v in raw.split(",") if v.strip()]
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="employee_ids must be comma-separated UUIDs") from exc
+
+
+def _narrow(visible_ids, wanted: list[uuid.UUID] | None):
+    """Intersect a visibility scope (None = everyone) with an explicit id
+    list -- never widens what the caller may see."""
+    if wanted is None:
+        return visible_ids
+    if visible_ids is None:
+        return wanted
+    allowed = set(visible_ids)
+    return [i for i in wanted if i in allowed]
+
+
+def _set_next_cursor(response, limit: int | None, rows: list, cursor_of) -> None:
+    """A full page carries the next page's keyset cursor in X-Next-Cursor
+    (no header = last page). `response` is None when a handler is called
+    directly (approval_inbox)."""
+    if isinstance(response, Response) and limit is not None and rows and len(rows) == limit:
+        response.headers["X-Next-Cursor"] = cursor_of(rows[-1])
+        response.headers["Access-Control-Expose-Headers"] = "X-Next-Cursor"
+
+
+def _work_entry_ids(db: Session, current_user: models.User, employee_id, employee_ids):
+    """Visibility for work entries / timesheets (as before), narrowed to
+    one employee and/or an explicit id list."""
+    visible_ids = _only_employee(current_user, crud.get_visible_employee_ids_for_docs(db, current_user), employee_id)
+    wanted = _id_list(employee_ids)
+    if wanted is not None and employee_id is None and visible_ids is not None and current_user.employee_id is not None:
+        # Your own entries are always allowed (same rule as _only_employee).
+        visible_ids = list(set(visible_ids) | {current_user.employee_id})
+    return _narrow(visible_ids, wanted)
+
+
+@router.get("/work-entries/summary")
+def work_entries_summary(
+    status: str | None = None,
+    from_date: date | None = None,
+    to_date: date | None = None,
+    employee_id: uuid.UUID | None = None,
+    employee_ids: str | None = None,
+    billable: bool | None = None,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+) -> dict:
+    """Count and hours over every work entry GET /work-entries returns for
+    the same filters (the Work screen's drill header, dashboards)."""
+    ids = _work_entry_ids(db, current_user, employee_id, employee_ids)
+    return crud.work_entry_totals(db, current_user.company_id, status=status, employee_ids=ids,
+                                  from_date=from_date, to_date=to_date, billable=billable)
+
+
+@router.get("/work-entries/rollup")
+def work_entries_rollup(
+    period: str = Query(default="day", pattern="^(day|month)$"),
+    employee_id: uuid.UUID | None = None,
+    employee_ids: str | None = None,
+    limit: int = Query(default=DEFAULT_LIST_LIMIT, ge=1, le=500),
+    cursor: str | None = None,
+    response: Response = None,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+) -> list[dict]:
+    """Per-employee daily / monthly totals of work entries (Timesheets >
+    Daily / Monthly), aggregated in SQL and keyset-paged (X-Next-Cursor)."""
+    ids = _work_entry_ids(db, current_user, employee_id, employee_ids)
+    try:
+        rows = crud.work_entry_rollup(db, current_user.company_id, monthly=period == "month",
+                                      employee_ids=ids, limit=limit, cursor=cursor)
+    except crud.InvalidCursor as exc:
+        raise HTTPException(status_code=400, detail="Invalid pagination cursor") from exc
+    _set_next_cursor(response, limit, rows, crud.work_entry_rollup_cursor)
+    for r in rows:
+        r.pop("_sort_name", None)
+    return rows
+
+
 @router.get("/work-entries", response_model=list[schemas.WorkEntryOut])
 def list_work_entries(
     status: str | None = None,
@@ -143,13 +229,27 @@ def list_work_entries(
     offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
+    # Server-side paging / filters for the Work screen (Performance &
+    # Scalability Guide s1/s2): several employees (team view / drill-down),
+    # billable only / non-billable only, keyset cursor.
+    employee_ids: str | None = None,
+    billable: bool | None = None,
+    cursor: str | None = None,
+    response: Response = None,
 ):
+    """A full page carries the next page's keyset cursor in the
+    X-Next-Cursor header; no header = last page."""
     company = db.get(models.Company, current_user.company_id)
-    visible_ids = _only_employee(current_user, crud.get_visible_employee_ids_for_docs(db, current_user), employee_id)
-    rows = crud.list_work_entries(
-        db, company.id, status=status, employee_ids=visible_ids,
-        from_date=from_date, to_date=to_date, limit=limit, offset=offset,
-    )
+    visible_ids = _work_entry_ids(db, current_user, employee_id, employee_ids)
+    try:
+        rows = crud.list_work_entries(
+            db, company.id, status=status, employee_ids=visible_ids,
+            from_date=from_date, to_date=to_date, limit=limit, offset=offset,
+            billable=billable, cursor=cursor,
+        )
+    except crud.InvalidCursor as exc:
+        raise HTTPException(status_code=400, detail="Invalid pagination cursor") from exc
+    _set_next_cursor(response, limit, rows, lambda e: crud.encode_cursor(e.entry_date.isoformat(), e.id))
     approver_ids = {e.approver_id for e in rows if e.approver_id}
     names = crud.employee_display_names_bulk(db, approver_ids)
     custom = form_config.load_custom_values(db, company.id, "work_entry", [e.id for e in rows])
@@ -525,6 +625,7 @@ def edit_work_entry(
 @router.delete("/work-entries/{work_entry_id}", status_code=204)
 def delete_work_entry(
     work_entry_id: uuid.UUID,
+    reason: Annotated[str | None, Query(max_length=500)] = None,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
@@ -537,9 +638,9 @@ def delete_work_entry(
     owner_employee_id = entry.timesheet.employee_id
     week_start = entry.timesheet.week_start
     entry_id = entry.id
-    crud.create_audit_log(db, company.id, current_user.id, "delete", "work_entry", entry_id)
-    db.delete(entry)
-    db.flush()
+    crud.create_audit_log(db, company.id, current_user.id, "soft_delete", "work_entry", entry_id,
+                          changes={"reason": reason})
+    soft_delete.mark_deleted(db, entry, reason, current_user.id)
     crud.resync_timesheet_hours(db, owner_employee_id, week_start)
     db.commit()
 
@@ -600,13 +701,24 @@ def list_timesheets(
     offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
+    # Several employees (team view) + keyset cursor (Performance &
+    # Scalability Guide s1/s2).
+    employee_ids: str | None = None,
+    cursor: str | None = None,
+    response: Response = None,
 ):
+    """A full page carries the next page's keyset cursor in the
+    X-Next-Cursor header; no header = last page."""
     company = db.get(models.Company, current_user.company_id)
-    visible_ids = _only_employee(current_user, crud.get_visible_employee_ids_for_docs(db, current_user), employee_id)
-    rows = crud.list_timesheets(
-        db, company.id, status=status, employee_ids=visible_ids,
-        from_date=from_date, to_date=to_date, limit=limit, offset=offset,
-    )
+    visible_ids = _work_entry_ids(db, current_user, employee_id, employee_ids)
+    try:
+        rows = crud.list_timesheets(
+            db, company.id, status=status, employee_ids=visible_ids,
+            from_date=from_date, to_date=to_date, limit=limit, offset=offset, cursor=cursor,
+        )
+    except crud.InvalidCursor as exc:
+        raise HTTPException(status_code=400, detail="Invalid pagination cursor") from exc
+    _set_next_cursor(response, limit, rows, lambda t: crud.encode_cursor(t.week_start.isoformat(), t.id))
     approver_ids = {t.approver_id for t in rows if t.approver_id}
     names = crud.employee_display_names_bulk(db, approver_ids)
     hours = crud.compute_timesheet_hours_bulk(
@@ -698,6 +810,7 @@ def preview_timesheet_hours(
 @router.delete("/timesheets/{timesheet_id}", status_code=204)
 def delete_timesheet(
     timesheet_id: uuid.UUID,
+    reason: Annotated[str | None, Query(max_length=500)] = None,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
@@ -720,6 +833,7 @@ def delete_timesheet(
         select(models.WorkEntry.id)
         .where(models.WorkEntry.timesheet_id == timesheet_id)
         .limit(1)
+        .execution_options(include_deleted=True)  # soft-deleted entries still reference the timesheet (FK)
     )
     if has_entries is not None:
         raise HTTPException(
@@ -727,8 +841,9 @@ def delete_timesheet(
             detail="This timesheet still has Work Entries logged against it -- delete or move those first.",
         )
     company = db.get(models.Company, current_user.company_id)
-    crud.create_audit_log(db, company.id, current_user.id, "delete", "timesheet", timesheet_id)
-    db.delete(timesheet)
+    crud.create_audit_log(db, company.id, current_user.id, "soft_delete", "timesheet", timesheet_id,
+                          changes={"reason": reason})
+    soft_delete.mark_deleted(db, timesheet, reason, current_user.id)  # restore: /api/soft-delete/timesheets
     db.commit()
 
 
@@ -847,16 +962,44 @@ def list_overtime_requests(
     offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
+    # Server-side slices / paging (Performance & Scalability Guide s1/s2).
+    # Plain defaults: approval_inbox calls this handler directly.
+    status: str | None = None,
+    employee_id: uuid.UUID | None = None,
+    employee_ids: str | None = None,
+    open_sessions: bool = False,
+    cursor: str | None = None,
+    response: Response = None,
+    id: uuid.UUID | None = None,  # noqa: A002 -- ?id=: one request (deep link), same visibility
+    # Server-side search / range (employee name or code; work_date).
+    q: str | None = None,
+    from_date: date | None = None,
+    to_date: date | None = None,
 ):
+    """open_sessions: approved requests whose session is still open
+    (scheduled / clocked in / missed punch) -- the Clock In / Out button.
+    A full page carries the next page's keyset cursor in X-Next-Cursor."""
     company = db.get(models.Company, current_user.company_id)
     # Sessions start / end by the clock -- bring them up to date first so
     # every screen shows the real state (the scheduler does this too).
     if overtime.advance_sessions(db, company.id):
         db.commit()
     visible_ids = crud.get_visible_employee_ids_for_requests(db, current_user, "overtime_request")
-    rows = crud.list_overtime_requests(
-        db, company.id, employee_ids=visible_ids, limit=limit, offset=offset,
-    )
+    if employee_id is not None:
+        allowed = (employee_id == current_user.employee_id or visible_ids is None
+                   or employee_id in set(visible_ids))
+        visible_ids = [employee_id] if allowed else []
+    visible_ids = _narrow(visible_ids, _id_list(employee_ids))
+    try:
+        rows = crud.list_overtime_requests(
+            db, company.id, employee_ids=visible_ids, limit=limit, offset=offset,
+            statuses=[status] if status else (["approved"] if open_sessions else None),
+            session_states=overtime.OPEN_STATES if open_sessions else None, cursor=cursor,
+            request_id=id, search=q, from_date=from_date, to_date=to_date,
+        )
+    except crud.InvalidCursor as exc:
+        raise HTTPException(status_code=400, detail="Invalid pagination cursor") from exc
+    _set_next_cursor(response, limit, rows, lambda r: crud.encode_cursor(r.created_at.isoformat(), r.id))
     ids = {r.approver_id for r in rows if r.approver_id} | {r.employee_id for r in rows}
     names = crud.employee_display_names_bulk(db, ids)
     crud.preload_employees(db, {r.employee_id for r in rows})  # PERF-09 / P10: no per-row db.get

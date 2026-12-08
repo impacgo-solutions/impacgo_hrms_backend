@@ -2,7 +2,8 @@
 Offboarding). HR enters every earning / deduction; the totals are always
 computed from those lines.
 
-    GET  /api/fnf-settlements                          every exit + its settlement status
+    GET  /api/fnf-settlements                          exits + settlement status (paged, ?status=)
+    GET  /api/fnf-settlements/counts                   exits per F&F status (whole company)
     GET  /api/exit-requests/{exit_id}/fnf              settlement, reference items, allowed actions
     PUT  /api/exit-requests/{exit_id}/fnf              save the draft (lines + notes)
     POST /api/exit-requests/{exit_id}/fnf/approve      draft -> approved
@@ -20,13 +21,13 @@ from __future__ import annotations
 
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import select
+from fastapi import APIRouter, Depends, HTTPException, Response
+from sqlalchemy import case, func, select, tuple_
 from sqlalchemy.orm import Session
 
 from .. import crud, exit_letter_html_renderer as renderer, form_config, models, schemas
 from ..database import get_db
-from ..deps import _OWNER_ROLE_NAME, require_module_enabled, require_permission
+from ..deps import _OWNER_ROLE_NAME, ListPage, require_module_enabled, require_permission
 
 router = APIRouter(
     prefix="/api",
@@ -151,23 +152,88 @@ def _existing(detail: dict) -> models.FinalSettlement:
     return settlement
 
 
-@router.get("/fnf-settlements", response_model=list[schemas.FnfSummaryOut])
-def list_fnf_settlements(
-    db: Session = Depends(get_db),
-    current_user: models.User = Depends(_require_payroll),
-):
-    rows = db.scalars(
+_FNF_STATUSES = ("none", "draft", "approved", "paid")
+
+
+def _fnf_settlement_status_expr():
+    """The exit's F&F status ('none' | 'draft' | 'approved' | 'paid') in SQL
+    -- same mapping as crud.fnf_status (legacy 'posted' reads as approved)."""
+    raw = (
+        select(models.FinalSettlement.status)
+        .where(models.FinalSettlement.exit_id == models.ExitRequestModel.id)
+        .limit(1)
+        .scalar_subquery()
+    )
+    return case((raw.is_(None), "none"), (raw == "posted", "approved"), else_=raw)
+
+
+def _fnf_exits_query(company_id: uuid.UUID):
+    return (
         select(models.ExitRequestModel)
         .join(models.Employee, models.Employee.id == models.ExitRequestModel.employee_id)
-        .where(models.Employee.company_id == current_user.company_id)
-        .order_by(models.ExitRequestModel.resignation_date.desc())
-    ).all()
+        .where(models.Employee.company_id == company_id)
+    )
+
+
+@router.get("/fnf-settlements", response_model=list[schemas.FnfSummaryOut])
+def list_fnf_settlements(
+    page: ListPage = Depends(),
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(_require_payroll),
+    # Server-side status filter (the tab's chips) and keyset paging, newest
+    # resignation first: a full page carries the next cursor in X-Next-Cursor
+    # (none = last page). Per-status totals: GET /fnf-settlements/counts.
+    status: str | None = None,
+    cursor: str | None = None,
+    response: Response = None,
+):
+    page = ListPage.of(page)
+    q = _fnf_exits_query(current_user.company_id).order_by(
+        models.ExitRequestModel.resignation_date.desc(), models.ExitRequestModel.id.desc())
+    if status is not None and status != "all":
+        if status not in _FNF_STATUSES:
+            raise HTTPException(status_code=422, detail=f"status must be one of: all, {', '.join(_FNF_STATUSES)}")
+        q = q.where(_fnf_settlement_status_expr() == status)
+    if cursor:
+        try:
+            last_date, last_id = crud.decode_date_cursor(cursor)
+        except crud.InvalidCursor as exc:
+            raise HTTPException(status_code=400, detail="Invalid pagination cursor") from exc
+        q = q.where(tuple_(models.ExitRequestModel.resignation_date, models.ExitRequestModel.id)
+                    < tuple_(last_date, last_id))
+    rows = db.scalars(page.apply(q)).all()
+    if isinstance(response, Response) and rows and len(rows) == page.limit:
+        response.headers["X-Next-Cursor"] = crud.encode_cursor(rows[-1].resignation_date.isoformat(), rows[-1].id)
+        response.headers["Access-Control-Expose-Headers"] = "X-Next-Cursor"
     out = []
     for r in rows:
         detail = crud.get_exit_letter_detail(db, current_user.company_id, r.id)
         if detail is not None:
             out.append(schemas.FnfSummaryOut(**_summary_fields(detail)))
     return out
+
+
+@router.get("/fnf-settlements/counts")
+def count_fnf_settlements(
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(_require_payroll),
+) -> dict[str, int]:
+    """Exits per F&F status over the whole company (the tab's chip counts --
+    never counted from a loaded page): {"all", "none", "draft", "approved",
+    "paid"}. Same rows and access rule as GET /fnf-settlements."""
+    sub = (
+        select(_fnf_settlement_status_expr().label("fnf_status"))
+        .select_from(models.ExitRequestModel)
+        .join(models.Employee, models.Employee.id == models.ExitRequestModel.employee_id)
+        .where(models.Employee.company_id == current_user.company_id)
+        .subquery()
+    )
+    counts = {"all": 0, **{s: 0 for s in _FNF_STATUSES}}
+    for status, n in db.execute(select(sub.c.fnf_status, func.count()).group_by(sub.c.fnf_status)).all():
+        counts["all"] += n
+        if status in counts:
+            counts[status] += n
+    return counts
 
 
 @router.get("/exit-requests/{exit_id}/fnf", response_model=schemas.FnfDetailOut)

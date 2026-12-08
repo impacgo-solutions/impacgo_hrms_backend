@@ -46,10 +46,13 @@ def render_payslip_pdf(slip_detail: dict, template: dict, company_name: str) -> 
     story.append(Paragraph(f"Payslip for {period_label}", sub_style))
     story.append(Spacer(1, 8))
 
+    from . import payroll_period as _pp
+
     header_rows = [
         ["Employee Name", employee_name, "Employee Code", employee.employee_code if employee else "—"],
         ["Pay Period", period_label, "Status", (slip.status or "—").title()],
-        ["Working Days", str(slip.working_days), "LOP Days", str(slip.lop_days)],
+        ["Paid Days", f"{_pp.slip_paid_days(slip, run, slip_detail.get('lop_day_basis')):g}", "LOP Days",
+         f"{float(slip.lop_days or 0) + _pp.slip_lop_leave_days(slip):g}"],
     ]
     header_table = Table(header_rows, colWidths=[35 * mm, 55 * mm, 35 * mm, 55 * mm])
     header_table.setStyle(

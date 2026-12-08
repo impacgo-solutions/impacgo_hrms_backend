@@ -50,7 +50,7 @@ class TemplateDesignTests(_Base):
                 html = tr.render_template_html(d["layout_html"], t["css"], d["sample"],
                                                verbatim_keys=tuple(d["verbatim_keys"]))
                 self.assertIsNone(_LEFTOVER.search(html), (doc_type, t["key"], _LEFTOVER.search(html)))
-        self.assertEqual(self.code(td_api.get_template_designs, "payslip", db=self.db, current_user=self.user), 404)
+        self.assertEqual(self.code(td_api.get_template_designs, "no_such_doc_type", db=self.db, current_user=self.user), 404)
 
     def code(self, fn, *a, **k):
         with self.assertRaises(HTTPException) as ctx:
@@ -83,6 +83,23 @@ class TemplateDesignTests(_Base):
         iol.ensure_default_template(self.db, self.company.id)
         self.assertEqual((legacy.html_body, legacy.css_styles), (iol.DEFAULT_HTML, iol.DEFAULT_CSS))
         self.assertEqual(edited.html_body, "<p>mine</p>")
+
+    def test_intern_offer_has_designation_and_email_acceptance(self):
+        html = iol.DEFAULT_HTML
+        self.assertIn('<td class="k">Internship Role</td>', html)
+        self.assertIn('<td class="k">Designation</td><td>{{designation}}</td>', html)
+        self.assertIn('<td class="k">Department</td>', html)
+        self.assertIn("To accept this internship offer, please reply to this email confirming your acceptance "
+                      "of the terms and conditions mentioned above.", html)
+        self.assertNotIn("Signature:", html)
+        self.assertNotIn("Date: ____", html)
+        # An unedited copy of the previous layout is upgraded; an edited one is left alone.
+        self.db.query(iol.MODEL).filter(iol.MODEL.company_id == self.company.id).delete()
+        prev = iol.create(self.db, self.company.id, name="Prev", html_body=iol._PREV_HTML,
+                          css_styles=iol.DEFAULT_CSS, is_active=True, created_by=None)
+        self.assertIn("Signature:", prev.html_body)
+        iol.ensure_default_template(self.db, self.company.id)
+        self.assertEqual(prev.html_body, iol.DEFAULT_HTML)
 
 
 if __name__ == "__main__":
