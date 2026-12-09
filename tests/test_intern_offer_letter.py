@@ -101,5 +101,33 @@ class InternOfferLetterTests(_Base):
         self.assertEqual(len(iol.list_templates(self.db, self.company.id)), 1)
 
 
+class SignatoryChoiceTests(unittest.TestCase):
+    """Two Organization Owners with the SAME joining date (the production case): the CEO signs, not the Director, whatever
+    order the database returns them in."""
+
+    def emp(self, code, joined, idv):
+        return mock.Mock(employee_code=code, date_of_joining=joined, id=idv)
+
+    def test_ceo_wins_a_tie_on_joining_date_in_either_row_order(self):
+        joined = datetime.date(2020, 3, 18)
+        director = (self.emp("EMP359", joined, "20d8"), "Director")
+        ceo = (self.emp("EMP369", joined, "5bcc"), "Founder & CEO")
+        for rows in ([director, ceo], [ceo, director]):
+            self.assertIs(min(rows, key=lambda r: iol.signatory_rank(*r))[0], ceo[0])
+
+    def test_without_a_ceo_the_earliest_joiner_then_code_decides(self):
+        a = (self.emp("E2", datetime.date(2019, 1, 1), "2"), "Director")
+        b = (self.emp("E1", datetime.date(2020, 1, 1), "1"), "Director")
+        self.assertIs(min([b, a], key=lambda r: iol.signatory_rank(*r))[0], a[0])
+        c = (self.emp("E1", datetime.date(2019, 1, 1), "9"), "Director")
+        self.assertIs(min([a, c], key=lambda r: iol.signatory_rank(*r))[0], c[0])
+        self.assertIsNone(None)
+
+    def test_missing_dates_and_designations_never_raise(self):
+        x = (self.emp(None, None, "1"), None)
+        y = (self.emp("E1", datetime.date(2020, 1, 1), "2"), "CEO")
+        self.assertIs(min([x, y], key=lambda r: iol.signatory_rank(*r))[0], y[0])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -293,27 +293,32 @@ def internship_period(offer) -> tuple[datetime.date | None, datetime.date | None
     return start, end, duration
 
 
+def signatory_rank(employee, designation_name: str | None) -> tuple:
+    """Sort key choosing the letter's signatory among several Organization Owners / CEOs: the one whose designation says CEO
+    first (the Founder & CEO signs, not a Director), then the earliest joiner, then employee code and id so a tie on every
+    earlier key can never flip between two runs."""
+    is_ceo = "ceo" in (designation_name or "").lower()
+    return (0 if is_ceo else 1, employee.date_of_joining or datetime.date.max, employee.employee_code or "", str(employee.id))
+
+
 def _signatory(db: Session, company_id: uuid.UUID) -> tuple[str, str, str | None, str | None]:
     """(name, designation, work email, phone) of the company's Organization
-    Owner / CEO -- the letter's authorised signatory."""
-    row = db.execute(
-        select(models.Employee)
+    Owner / CEO -- the letter's authorised signatory. With several owners the
+    CEO is preferred (see signatory_rank)."""
+    rows = db.execute(
+        select(models.Employee, models.Designation.name)
         .join(models.User, models.User.employee_id == models.Employee.id)
         .join(models.UserRole, models.UserRole.user_id == models.User.id)
         .join(models.Role, models.Role.id == models.UserRole.role_id)
+        .outerjoin(models.Designation, models.Designation.id == models.Employee.designation_id)
         .where(models.Role.name == _OWNER_ROLE, models.Employee.company_id == company_id,
                models.Employee.is_active.is_(True))
-        .order_by(models.Employee.date_of_joining)
-        .limit(1)
-    ).scalar()
-    if row is None:
+    ).all()
+    if not rows:
         return "Authorised Signatory", "—", None, None
+    row, designation_name = min(rows, key=lambda r: signatory_rank(r[0], r[1]))
     name = " ".join(p for p in (_clean(row.first_name), _clean(row.last_name)) if p) or "Authorised Signatory"
-    designation = None
-    if getattr(row, "designation_id", None):
-        des = db.get(models.Designation, row.designation_id)
-        designation = _clean(getattr(des, "name", None))
-    return name, designation or "Authorised Signatory", _clean(row.work_email), _clean(row.personal_phone)
+    return name, _clean(designation_name) or "Authorised Signatory", _clean(row.work_email), _clean(row.personal_phone)
 
 
 def build_placeholders(db: Session, detail: dict, company) -> dict[str, str]:
