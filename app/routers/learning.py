@@ -1,6 +1,6 @@
 import datetime as _dt
 import re
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy.orm import Session
@@ -43,8 +43,8 @@ def _parse_duration_hours(duration: str) -> float | None:
 
 @router.get("/courses", response_model=list[schemas.CourseOut])
 def list_courses(
-    q: str | None = Query(default=None, max_length=200),
-    category: str | None = Query(default=None, max_length=60),
+    q: Annotated[str | None, Query(max_length=200)] = None,
+    category: Annotated[str | None, Query(max_length=60)] = None,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
@@ -87,7 +87,7 @@ def list_certifications(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
     cursor: str | None = None,
-    q: str | None = Query(default=None, max_length=200),
+    q: Annotated[str | None, Query(max_length=200)] = None,
     status: Literal["active", "expiring_soon", "expired", "valid"] | None = None,
     response: Response = None,
 ):

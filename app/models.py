@@ -970,6 +970,9 @@ class AttendanceRegularization(Base):
     __tablename__ = "hcm_attendance_regularizations"
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    # Default list order is newest first (crud.created_sort_key); stamped on insert by database._stamp_audit_fields. NULL = created before
+    # db/2026_12_10_created_at_for_lists.sql: such rows sort after every new row and keep their previous order.
+    created_at: Mapped[datetime.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     employee_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("core_employees.id")
     )
@@ -1554,6 +1557,9 @@ class Loan(Base):
     __tablename__ = "hcm_loans"
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    # Default list order is newest first (crud.created_sort_key); stamped on insert by database._stamp_audit_fields. NULL = created before
+    # db/2026_12_10_created_at_for_lists.sql: such rows sort after every new row and keep their previous order.
+    created_at: Mapped[datetime.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     employee_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("core_employees.id")
     )
@@ -1571,6 +1577,9 @@ class TaxDeclaration(Base):
     __tablename__ = "hcm_tax_declarations"
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    # Default list order is newest first (crud.created_sort_key); stamped on insert by database._stamp_audit_fields. NULL = created before
+    # db/2026_12_10_created_at_for_lists.sql: such rows sort after every new row and keep their previous order.
+    created_at: Mapped[datetime.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     employee_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("core_employees.id")
     )
@@ -2114,6 +2123,9 @@ class CompanyOkr(Base):
     __tablename__ = "hcm_company_okrs"
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    # Default list order is newest first (crud.created_sort_key); stamped on insert by database._stamp_audit_fields. NULL = created before
+    # db/2026_12_10_created_at_for_lists.sql: such rows sort after every new row and keep their previous order.
+    created_at: Mapped[datetime.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     company_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("core_companies.id")
     )
@@ -2294,6 +2306,9 @@ class AssetInventoryItem(SoftDeleteMixin, Base):
     __tablename__ = "hcm_asset_inventory"
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    # Default list order is newest first (crud.created_sort_key); stamped on insert by database._stamp_audit_fields. NULL = created before
+    # db/2026_12_10_created_at_for_lists.sql: such rows sort after every new row and keep their previous order.
+    created_at: Mapped[datetime.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     company_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("core_companies.id")
     )
@@ -2341,6 +2356,9 @@ class AssetAssignment(Base):
     __tablename__ = "hcm_asset_assignments"
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    # Default list order is newest first (crud.created_sort_key); stamped on insert by database._stamp_audit_fields. NULL = created before
+    # db/2026_12_10_created_at_for_lists.sql: such rows sort after every new row and keep their previous order.
+    created_at: Mapped[datetime.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     asset_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("hcm_asset_inventory.id")
     )
@@ -2413,6 +2431,9 @@ class DocumentRecord(SoftDeleteMixin, Base):
     __tablename__ = "hcm_document_records"
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    # Default list order is newest first (crud.created_sort_key); stamped on insert by database._stamp_audit_fields. NULL = created before
+    # db/2026_12_10_created_at_for_lists.sql: such rows sort after every new row and keep their previous order.
+    created_at: Mapped[datetime.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     employee_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("core_employees.id")
     )
@@ -3087,6 +3108,9 @@ class SalaryRevisionRequest(Base):
     __tablename__ = "hcm_salary_revision_requests"
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    # Default list order is newest first (crud.created_sort_key); stamped on insert by database._stamp_audit_fields. NULL = created before
+    # db/2026_12_10_created_at_for_lists.sql: such rows sort after every new row and keep their previous order.
+    created_at: Mapped[datetime.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     employee_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("core_employees.id")
     )
@@ -3108,6 +3132,9 @@ class AssetRequestModel(Base):
     __tablename__ = "hcm_asset_requests"
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    # Default list order is newest first (crud.created_sort_key); stamped on insert by database._stamp_audit_fields. NULL = created before
+    # db/2026_12_10_created_at_for_lists.sql: such rows sort after every new row and keep their previous order.
+    created_at: Mapped[datetime.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     employee_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("core_employees.id")
     )
@@ -3819,6 +3846,9 @@ class EmployeeSkillRating(Base):
     __tablename__ = "hcm_employee_skill_ratings"
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    # Default list order is newest first (crud.created_sort_key); stamped on insert by database._stamp_audit_fields. NULL = created before
+    # db/2026_12_10_created_at_for_lists.sql: such rows sort after every new row and keep their previous order.
+    created_at: Mapped[datetime.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     employee_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("core_employees.id")
     )

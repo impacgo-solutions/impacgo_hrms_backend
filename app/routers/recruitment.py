@@ -2,6 +2,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy.orm import Session
 
+import types
 import uuid
 from datetime import datetime, timezone
 
@@ -89,7 +90,7 @@ def list_job_openings(
                                       status=_csv(status), cursor=cursor)
     except crud.InvalidCursor as exc:
         raise _bad_cursor(exc) from exc
-    _set_next_cursor(response, limit, rows, lambda o: crud.encode_cursor(o.posted_date.isoformat(), o.id))
+    _set_next_cursor(response, limit, rows, lambda o: crud.created_cursor(o, o.posted_date))
     return [_job_opening_out(o) for o in rows]
 
 
@@ -219,7 +220,7 @@ def list_offers(
         rows = crud.list_offers(db, company.id, limit=limit, offset=offset, cursor=cursor)
     except crud.InvalidCursor as exc:
         raise _bad_cursor(exc) from exc
-    _set_next_cursor(response, limit, rows, lambda o: crud.encode_cursor(o["offer_date"].isoformat(), o["id"]))
+    _set_next_cursor(response, limit, rows, lambda o: crud.created_cursor(types.SimpleNamespace(created_at=o["created_at"], id=o["id"]), o["offer_date"]))
     return rows
 
 
@@ -887,7 +888,7 @@ def list_hiring_requisitions(
         )
     except crud.InvalidCursor as exc:
         raise _bad_cursor(exc) from exc
-    _set_next_cursor(response, limit, rows, lambda r: crud.encode_cursor("", r.id))
+    _set_next_cursor(response, limit, rows, crud.created_cursor)
     return [_hiring_requisition_out(db, r) for r in rows]
 
 

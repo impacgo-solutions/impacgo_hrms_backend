@@ -1595,7 +1595,7 @@ def list_reimbursements(
     except crud.InvalidCursor as exc:
         raise HTTPException(status_code=400, detail="Invalid pagination cursor") from exc
     _set_next_cursor(response, limit, claims,
-                     lambda c: crud.encode_cursor(c.claim_date.isoformat(), c.id))
+                     lambda c: crud.created_cursor(c, c.claim_date))
     approver_ids = {c.approver_id for c in claims if c.approver_id}
     names = crud.employee_display_names_bulk(db, approver_ids)
     # Employees in one query (was a db.get per claim for decided_by_manager_type).
@@ -1775,7 +1775,7 @@ def list_salary_revision_requests(
             )
     except crud.InvalidCursor as exc:
         raise HTTPException(status_code=400, detail="Invalid pagination cursor") from exc
-    _set_next_cursor(response, limit, requests, lambda r: crud.encode_cursor("", r.id))
+    _set_next_cursor(response, limit, requests, crud.created_cursor)
     approver_ids = {r.approver_id for r in requests if r.approver_id}
     names = crud.employee_display_names_bulk(db, approver_ids)
     from .. import travel_expense as te
@@ -1929,7 +1929,7 @@ def list_loans(
                                 employee_id=target, cursor=cursor, search=q, status=status)
     except crud.InvalidCursor as exc:
         raise HTTPException(status_code=400, detail="Invalid pagination cursor") from exc
-    _set_next_cursor(response, limit, loans, lambda r: crud.encode_cursor("", r.id))
+    _set_next_cursor(response, limit, loans, crud.created_cursor)
     return loans
 
 
@@ -1996,7 +1996,7 @@ def list_tax_declarations(
         )
     except crud.InvalidCursor as exc:
         raise HTTPException(status_code=400, detail="Invalid pagination cursor") from exc
-    _set_next_cursor(response, limit, declarations, lambda r: crud.encode_cursor("", r.id))
+    _set_next_cursor(response, limit, declarations, crud.created_cursor)
     return declarations
 
 

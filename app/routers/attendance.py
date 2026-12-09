@@ -1101,7 +1101,7 @@ def list_regularizations(
         raise HTTPException(status_code=400, detail="Invalid pagination cursor") from exc
     if isinstance(response, Response) and limit is not None and rows and len(rows) == limit:
         last = rows[-1]
-        response.headers["X-Next-Cursor"] = crud.encode_cursor(last.attendance_date.isoformat(), last.id)
+        response.headers["X-Next-Cursor"] = crud.created_cursor(last, last.attendance_date)
         response.headers["Access-Control-Expose-Headers"] = "X-Next-Cursor"
     name_ids = {r.employee_id for r in rows} | {r.approver_id for r in rows if r.approver_id}
     names = crud.employee_display_names_bulk(db, name_ids)

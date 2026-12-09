@@ -125,7 +125,7 @@ def list_travel_requests(
         )
     except crud.InvalidCursor as exc:
         raise HTTPException(status_code=400, detail="Invalid pagination cursor") from exc
-    _set_next_cursor(response, limit, rows, lambda r: crud.encode_cursor(r.from_date.isoformat(), r.id))
+    _set_next_cursor(response, limit, rows, lambda r: crud.created_cursor(r, r.from_date))
     id_pool = {r.employee_id for r in rows} | {r.approver_id for r in rows if r.approver_id}
     names = crud.employee_display_names_bulk(db, id_pool)
     codes = crud.employee_codes_bulk(db, {r.employee_id for r in rows})
@@ -512,7 +512,7 @@ def list_expense_reports(
         )
     except crud.InvalidCursor as exc:
         raise HTTPException(status_code=400, detail="Invalid pagination cursor") from exc
-    _set_next_cursor(response, limit, rows, lambda c: crud.encode_cursor(c.claim_date.isoformat(), c.id))
+    _set_next_cursor(response, limit, rows, lambda c: crud.created_cursor(c, c.claim_date))
     id_pool = {c.employee_id for c in rows} | {c.approver_id for c in rows if c.approver_id} \
         | {c.expense_approver_id for c in rows if c.expense_approver_id}
     names = crud.employee_display_names_bulk(db, id_pool)

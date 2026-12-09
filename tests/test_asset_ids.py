@@ -109,9 +109,9 @@ class AssetIdFormatTests(_QABase):
         marker = "QAPG" + uuid.uuid4().hex[:6].upper()
         tags = [self.create(tag=f"{marker}-{i}", model=f"{marker} model").json()["tag"] for i in range(5)]
         emp = self.template_emp
-        # Inventory: search + cursor -> exactly our 5, in tag order, no repeats.
+        # Inventory: search + cursor -> exactly our 5, newest created first (default list order), no repeats.
         found = self.walk("/api/asset-inventory", q=marker.lower())
-        self.assertEqual([a["tag"] for a in found], sorted(tags))
+        self.assertEqual([a["tag"] for a in found], list(reversed(tags)))
         full = self.walk("/api/asset-inventory")
         self.assertEqual(len(full), len({a["id"] for a in full}))
         self.assertEqual(len(full), len(self.client.get("/api/asset-inventory", params={"limit": 500}).json()))

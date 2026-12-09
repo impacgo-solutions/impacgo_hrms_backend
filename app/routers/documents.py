@@ -149,6 +149,6 @@ def list_document_records(
         raise HTTPException(status_code=400, detail="Invalid pagination cursor") from exc
     if isinstance(response, Response) and limit is not None and rows and len(rows) == limit:
         last = rows[-1]
-        response.headers["X-Next-Cursor"] = crud.encode_cursor(last.uploaded_on.isoformat(), last.id)
+        response.headers["X-Next-Cursor"] = crud.created_cursor(last, last.uploaded_on)
         response.headers["Access-Control-Expose-Headers"] = "X-Next-Cursor"
     return rows

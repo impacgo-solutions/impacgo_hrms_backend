@@ -240,7 +240,7 @@ def list_leave_requests(
         raise HTTPException(status_code=400, detail="Invalid pagination cursor") from exc
     if isinstance(response, Response) and limit is not None and rows and len(rows) == limit:
         last = rows[-1]
-        response.headers["X-Next-Cursor"] = crud.encode_cursor(last.from_date.isoformat(), last.id)
+        response.headers["X-Next-Cursor"] = crud.created_cursor(last, last.from_date)
         response.headers["Access-Control-Expose-Headers"] = "X-Next-Cursor"
     # Bulk-resolve every name and certificate list this whole page needs in
     # 2 queries total instead of up to 4 per row (see

@@ -4594,19 +4594,9 @@ def list_employees_full(
     )
     if visible_ids is not None:  # in the query, so pages stay full and correct
         q = q.where(models.Employee.id.in_(visible_ids or [uuid.UUID(int=0)]))
-    if cursor:
-        # API-04/C18: opaque cursor (legacy "<first_name>:<uuid>" still
-        # accepted); an undecodable one raises InvalidCursor -> 400 instead
-        # of silently restarting at page 1.
-        last_fname, last_id = decode_cursor(cursor)
-        q = q.where(
-            (models.Employee.first_name > last_fname)
-            | (
-                (models.Employee.first_name == last_fname)
-                & (models.Employee.id > last_id)
-            )
-        )
-    q = q.order_by(models.Employee.first_name, models.Employee.id)
+    # People directory: newest hire first; rows created together (and older rows) stay A-Z by first name. An undecodable cursor
+    # raises InvalidCursor -> 400 instead of silently restarting at page 1.
+    q = newest_first(q, models.Employee, cursor, then=(models.Employee.first_name,))
     if limit is not None:
         q = q.limit(limit + 1)
     rows = list(db.scalars(q).all())
@@ -4616,7 +4606,7 @@ def list_employees_full(
     from . import form_config as _fc
     custom_fields_by_emp = _fc.load_custom_values(db, company_id, "employee", [e.id for e in employees])
     next_cursor = (
-        encode_cursor(employees[-1].first_name, employees[-1].id)
+        created_cursor(employees[-1], employees[-1].first_name)
         if has_more and employees
         else None
     )
@@ -6894,6 +6884,64 @@ def decode_keyset_cursor(cursor: str, parse_key) -> tuple:
         raise InvalidCursor("Invalid pagination cursor") from exc
 
 
+# ── Default list order: newest created first ────────────────────────────────
+# Record lists (what people create day to day) show the newest record first: ORDER BY created_at DESC with a stable tie-breaker,
+# done in SQL so it holds across pages, filters, searches and refreshes. A NULL created_at (a row from before the table had that
+# column) counts as the epoch, so every new row sorts above old ones; `then` are the list's PREVIOUS ascending sort columns
+# (e.g. name), kept as the next tie-breaker so rows created together -- and all pre-existing rows -- keep the order users know.
+# Business-specific orders (attendance by date, payroll by period, effective-dated lookups, A-Z pickers) deliberately do not use this.
+_CREATED_EPOCH = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
+
+
+def created_sort_key(model):
+    """COALESCE(created_at, epoch) -- NULL (created before the column existed) sorts as the oldest."""
+    return func.coalesce(model.created_at, _CREATED_EPOCH)
+
+
+def _json_value(v):
+    return v.isoformat() if hasattr(v, "isoformat") else (v if isinstance(v, (str, int, float, bool)) or v is None else str(v))
+
+
+def created_cursor(row, *then_values) -> str:
+    """Keyset cursor pointing after [row] in a newest_first() list; [then_values] = that row's values of the `then` columns
+    (dates are written as ISO strings)."""
+    return encode_cursor(json.dumps([(row.created_at or _CREATED_EPOCH).isoformat(), *map(_json_value, then_values)]), row.id)
+
+
+def _then_spec(t):
+    if not isinstance(t, tuple):
+        return (t, False, str)
+    return (t[0], t[1] if len(t) > 1 else False, t[2] if len(t) > 2 else str)
+
+
+def newest_first(q, model, cursor: str | None = None, then: tuple = (), id_desc: bool | None = None):
+    """Order [q] newest created first and continue after [cursor] (made by created_cursor; None = first page; an undecodable
+    cursor -- including the pre-change id-only / date-only cursors -- raises InvalidCursor, which routers answer 400).
+    Order: created_at DESC (NULL = oldest), then the `then` columns (ascending unless given as (col, True, parse)), then id
+    (DESC when there are no `then` columns, else ASC; pass id_desc to force)."""
+    key = created_sort_key(model)
+    specs = [_then_spec(t) for t in then]
+    id_desc = (not specs) if id_desc is None else id_desc
+    if cursor:
+        raw, last_id = decode_cursor(cursor)
+        try:
+            parts = json.loads(raw)
+            if not isinstance(parts, list) or len(parts) != 1 + len(specs):
+                raise ValueError("cursor shape")
+            last_at = datetime.datetime.fromisoformat(parts[0])
+            last_then = [parse(v) for (_c, _d, parse), v in zip(specs, parts[1:])]
+        except (TypeError, ValueError, IndexError) as exc:
+            raise InvalidCursor("Invalid pagination cursor") from exc
+        terms = [(key, True, last_at), *[(c, d, v) for (c, d, _p), v in zip(specs, last_then)], (model.id, id_desc, last_id)]
+        clauses, equal = [], []
+        for col, desc, val in terms:
+            clauses.append(and_(*equal, (col < val) if desc else (col > val)))
+            equal.append(col == val)
+        q = q.where(or_(*clauses))
+    order = [key.desc(), *[(c.desc() if d else c) for c, d, _p in specs], model.id.desc() if id_desc else model.id]
+    return q.order_by(*order)
+
+
 def list_attendance_records(
     db: Session,
     company_id: uuid.UUID,
@@ -7286,14 +7334,7 @@ def list_regularizations(
     if to_date is not None:
         q = q.where(AR.attendance_date <= to_date)
     q = _employee_search_clause(q, search)  # Employee is already joined
-    if cursor:
-        key, last_id = decode_cursor(cursor)
-        try:
-            last_date = datetime.date.fromisoformat(key)
-        except ValueError as exc:
-            raise InvalidCursor("Invalid pagination cursor") from exc
-        q = q.where(tuple_(AR.attendance_date, AR.id) < tuple_(last_date, last_id))
-    q = q.order_by(AR.attendance_date.desc(), AR.id.desc())
+    q = newest_first(q, AR, cursor, then=((AR.attendance_date, True, datetime.date.fromisoformat),), id_desc=True)
     q = refine_list_query(q, AR)
     if offset:
         q = q.offset(offset)
@@ -7713,16 +7754,7 @@ def list_leave_requests(
     if to_date is not None:
         q = q.where(models.LeaveRequest.from_date <= to_date)
     q = _employee_search_filter(q, models.LeaveRequest.employee_id, search)
-    if cursor:
-        key, last_id = decode_cursor(cursor)
-        try:
-            last_date = datetime.date.fromisoformat(key)
-        except ValueError as exc:
-            raise InvalidCursor("Invalid pagination cursor") from exc
-        q = q.where(
-            tuple_(models.LeaveRequest.from_date, models.LeaveRequest.id) < tuple_(last_date, last_id)
-        )
-    q = q.order_by(models.LeaveRequest.from_date.desc(), models.LeaveRequest.id.desc())
+    q = newest_first(q, models.LeaveRequest, cursor, then=((models.LeaveRequest.from_date, True, datetime.date.fromisoformat),), id_desc=True)
     q = refine_list_query(q, models.LeaveRequest)
     if offset:
         q = q.offset(offset)
@@ -11438,15 +11470,14 @@ def list_reimbursements(
 
     open_only: still awaiting a decision (status 'pending').
     history:   everything else.
-    cursor: keyset cursor encode_cursor(claim_date, id) of the previous
-    page's last row; raises InvalidCursor when it can't be decoded."""
+    cursor: created_cursor(row, row.claim_date) of the previous page's last
+    row (newest created first); raises InvalidCursor when it can't be decoded."""
     q = (
         select(models.ExpenseClaim)
         .where(
             models.ExpenseClaim.company_id == company_id,
             models.ExpenseClaim.claim_no.like("REIM-%"),
         )
-        .order_by(models.ExpenseClaim.claim_date.desc(), models.ExpenseClaim.id.desc())
     )
     if employee_ids is not None:
         q = q.where(models.ExpenseClaim.employee_id.in_(employee_ids))
@@ -11461,15 +11492,8 @@ def list_reimbursements(
     emp_ids = employee_search_ids(search)
     if emp_ids is not None:
         q = q.where(models.ExpenseClaim.employee_id.in_(emp_ids))
-    if cursor:
-        key, last_id = decode_cursor(cursor)
-        try:
-            last_date = datetime.date.fromisoformat(key)
-        except ValueError as exc:
-            raise InvalidCursor("Invalid pagination cursor") from exc
-        q = q.where(
-            tuple_(models.ExpenseClaim.claim_date, models.ExpenseClaim.id) < tuple_(last_date, last_id)
-        )
+    q = newest_first(q, models.ExpenseClaim, cursor,
+                     then=((models.ExpenseClaim.claim_date, True, datetime.date.fromisoformat),), id_desc=True)
     q = refine_list_query(q, models.ExpenseClaim)
     if offset:
         q = q.offset(offset)
@@ -11508,7 +11532,6 @@ def list_loans(
         select(models.Loan)
         .join(models.Employee, models.Employee.id == models.Loan.employee_id)
         .where(models.Employee.company_id == company_id)
-        .order_by(models.Loan.id)
     )
     if employee_id is not None:
         q = q.where(models.Loan.employee_id == employee_id)
@@ -11517,7 +11540,7 @@ def list_loans(
         q = q.where(models.Loan.employee_id.in_(emp_ids))
     if status and status.strip():
         q = q.where(models.Loan.status == status.strip().lower())
-    q = _after_id_cursor(q, models.Loan.id, cursor)
+    q = newest_first(q, models.Loan, cursor)
     if offset:
         q = q.offset(offset)
     if limit is not None:
@@ -11573,7 +11596,6 @@ def list_tax_declarations(
         select(models.TaxDeclaration)
         .join(models.Employee, models.Employee.id == models.TaxDeclaration.employee_id)
         .where(models.Employee.company_id == company_id)
-        .order_by(models.TaxDeclaration.id)
     )
     if employee_id is not None:
         q = q.where(models.TaxDeclaration.employee_id == employee_id)
@@ -11582,7 +11604,7 @@ def list_tax_declarations(
         q = q.where(models.TaxDeclaration.employee_id.in_(emp_ids))
     if status and status.strip():
         q = q.where(models.TaxDeclaration.status == status.strip().lower())
-    q = _after_id_cursor(q, models.TaxDeclaration.id, cursor)
+    q = newest_first(q, models.TaxDeclaration, cursor)
     if offset:
         q = q.offset(offset)
     if limit is not None:
@@ -11649,14 +11671,7 @@ def list_job_openings(
     q = select(models.JobOpening).where(models.JobOpening.company_id == company_id)
     if status:
         q = q.where(models.JobOpening.status.in_(status))
-    if cursor:
-        key, last_id = decode_cursor(cursor)
-        try:
-            last_date = datetime.date.fromisoformat(key)
-        except ValueError as exc:
-            raise InvalidCursor("Invalid pagination cursor") from exc
-        q = q.where(tuple_(models.JobOpening.posted_date, models.JobOpening.id) < tuple_(last_date, last_id))
-    q = q.order_by(models.JobOpening.posted_date.desc(), models.JobOpening.id.desc())
+    q = newest_first(q, models.JobOpening, cursor, then=((models.JobOpening.posted_date, True, datetime.date.fromisoformat),), id_desc=True)
     if offset:
         q = q.offset(offset)
     if limit is not None:
@@ -12367,14 +12382,7 @@ def list_offers(
         .join(models.Candidate, models.Candidate.id == models.JobApplication.candidate_id)
         .where(models.Candidate.company_id == company_id)
     )
-    if cursor:
-        key, last_id = decode_cursor(cursor)
-        try:
-            last_date = datetime.date.fromisoformat(key)
-        except ValueError as exc:
-            raise InvalidCursor("Invalid pagination cursor") from exc
-        q = q.where(tuple_(models.Offer.offer_date, models.Offer.id) < tuple_(last_date, last_id))
-    q = q.order_by(models.Offer.offer_date.desc(), models.Offer.id.desc())
+    q = newest_first(q, models.Offer, cursor, then=((models.Offer.offer_date, True, datetime.date.fromisoformat),), id_desc=True)
     if offset:
         q = q.offset(offset)
     if limit is not None:
@@ -12394,6 +12402,7 @@ def list_offers(
             # Documents > Templates list Intern offers first for previews.
             "employment_type": offer.employment_type or offer.application.opening.employment_type or "",
             "offer_date": offer.offer_date,  # cursor key only (not in OfferOut)
+            "created_at": offer.created_at,  # cursor key only (not in OfferOut)
         }
         for offer in offers
     ]
@@ -12626,7 +12635,6 @@ def list_okrs(
     q = (
         select(models.CompanyOkr)
         .where(models.CompanyOkr.company_id == company_id)
-        .order_by(models.CompanyOkr.id)
     )
     pat = _like_pattern(search)
     if pat:
@@ -12647,9 +12655,7 @@ def list_okrs(
         q = q.where(prog <= 0)
     elif st == "in_progress":
         q = q.where(prog > 0, prog < 100)
-    if cursor:
-        _key, last_id = decode_cursor(cursor)
-        q = q.where(models.CompanyOkr.id > last_id)
+    q = newest_first(q, models.CompanyOkr, cursor)
     if offset:
         q = q.offset(offset)
     if limit is not None:
@@ -13126,11 +13132,11 @@ def list_asset_inventory(
     db: Session, company_id: uuid.UUID, limit: int | None = None, offset: int = 0,
     status: str | None = None, search: str | None = None, cursor: str | None = None,
 ) -> list[models.AssetInventoryItem]:
-    """Asset inventory ordered by (asset_tag, id).
+    """Asset inventory, newest created first; rows created together (and older rows) by (asset_tag, id).
 
     status: stored status key ('in_repair' also matches the legacy 'repair').
     search: case-insensitive match on tag / name / model / serial / type.
-    cursor: keyset cursor from encode_cursor(asset_tag, id) of the previous
+    cursor: created_cursor(row, row.asset_tag) of the previous
     page's last row (Performance & Scalability Guide s2); raises
     InvalidCursor when it can't be decoded."""
     item = models.AssetInventoryItem
@@ -13147,10 +13153,7 @@ def list_asset_inventory(
         # never adds a row. Results are exactly the old per-column ILIKE's.
         q = q.where(asset_search_expr().ilike(pat, escape="\\"),
                     or_(*(col.ilike(pat, escape="\\") for col in asset_search_columns())))
-    if cursor:
-        last_tag, last_id = decode_cursor(cursor)
-        q = q.where(tuple_(item.asset_tag, item.id) > tuple_(last_tag, last_id))
-    q = q.order_by(item.asset_tag, item.id)
+    q = newest_first(q, item, cursor, then=(item.asset_tag,))
     if offset:
         q = q.offset(offset)
     if limit is not None:
@@ -13284,14 +13287,19 @@ def list_asset_assignments(
             item.asset_tag.ilike(pat, escape="\\"),
             item.asset_name.ilike(pat, escape="\\"),
         ))
-    if cursor:
-        key, last_id = decode_cursor(cursor)
-        try:
-            last_date = datetime.date.fromisoformat(key)
-        except ValueError as exc:
-            raise InvalidCursor("Invalid pagination cursor") from exc
-        q = q.where(tuple_(sort_col, aa.id) < tuple_(last_date, last_id))
-    q = q.order_by(sort_col.desc(), aa.id.desc())
+    if returned:
+        # The Asset Returns log is a log of returns: latest return first (business order, kept).
+        if cursor:
+            key, last_id = decode_cursor(cursor)
+            try:
+                last_date = datetime.date.fromisoformat(key)
+            except ValueError as exc:
+                raise InvalidCursor("Invalid pagination cursor") from exc
+            q = q.where(tuple_(sort_col, aa.id) < tuple_(last_date, last_id))
+        q = q.order_by(sort_col.desc(), aa.id.desc())
+    else:
+        # Assignments: newest created first (cursor: created_cursor(row, row.assigned_on)).
+        q = newest_first(q, aa, cursor, then=((aa.assigned_on, True, datetime.date.fromisoformat),), id_desc=True)
     if offset:
         q = q.offset(offset)
     if limit is not None:
@@ -13414,14 +13422,7 @@ def list_document_records(
         q = q.where(func.lower(dr.document_type) == document_type.strip().lower())
     if status and status.strip():
         q = q.where(func.lower(dr.status) == status.strip().lower())
-    if cursor:
-        key, last_id = decode_cursor(cursor)
-        try:
-            last_date = datetime.date.fromisoformat(key)
-        except ValueError as exc:
-            raise InvalidCursor("Invalid pagination cursor") from exc
-        q = q.where(tuple_(dr.uploaded_on, dr.id) < tuple_(last_date, last_id))
-    q = q.order_by(dr.uploaded_on.desc(), dr.id.desc())
+    q = newest_first(q, dr, cursor, then=((dr.uploaded_on, True, datetime.date.fromisoformat),), id_desc=True)
     if offset:
         q = q.offset(offset)
     if limit is not None:
@@ -13567,8 +13568,8 @@ def list_projects(
     search: str | None = None,
     cursor: str | None = None,
 ) -> list[models.Project]:
-    """Ordered by (name, id). `search` matches name/code (ILIKE, wildcards
-    escaped); `cursor` (encode_cursor(name, id) of the previous page's last
+    """Newest created first, then (name, id). `search` matches name/code (ILIKE, wildcards
+    escaped); `cursor` (created_cursor(row, row.name) of the previous page's last
     row) continues after that row -- keyset paging for All Projects."""
     q = (
         select(models.Project)
@@ -13597,10 +13598,7 @@ def list_projects(
             models.Project.name.ilike(pat, escape="\\"),
             models.Project.code.ilike(pat, escape="\\"),
         ))
-    if cursor:
-        last_name, last_id = decode_cursor(cursor)
-        q = q.where(tuple_(models.Project.name, models.Project.id) > tuple_(last_name, last_id))
-    q = q.order_by(models.Project.name, models.Project.id)
+    q = newest_first(q, models.Project, cursor, then=(models.Project.name,))
     if offset:
         q = q.offset(offset)
     if limit is not None:
@@ -14943,13 +14941,12 @@ def list_salary_revision_requests(
         select(models.SalaryRevisionRequest)
         .join(models.Employee, models.Employee.id == models.SalaryRevisionRequest.employee_id)
         .where(models.Employee.company_id == company_id)
-        .order_by(models.SalaryRevisionRequest.id)
     )
     if employee_id is not ...:
         q = q.where(models.SalaryRevisionRequest.employee_id == employee_id)
     if status is not None:
         q = q.where(models.SalaryRevisionRequest.status == status)
-    q = _after_id_cursor(q, models.SalaryRevisionRequest.id, cursor)
+    q = newest_first(q, models.SalaryRevisionRequest, cursor)
     q = refine_list_query(q, models.SalaryRevisionRequest)
     if offset:
         q = q.offset(offset)
@@ -15001,10 +14998,7 @@ def list_asset_requests(
         q = q.where(ar.status == "pending")
     if history:
         q = q.where(ar.status != "pending")
-    if cursor:
-        _key, last_id = decode_cursor(cursor)
-        q = q.where(ar.id > last_id)
-    q = q.order_by(ar.id)
+    q = newest_first(q, ar, cursor)
     q = refine_list_query(q, ar)
     if offset:
         q = q.offset(offset)
@@ -15218,15 +15212,12 @@ def list_hiring_requisitions(
         select(models.HiringRequisition)
         .join(models.Employee, models.Employee.id == models.HiringRequisition.requested_by)
         .where(models.Employee.company_id == company_id)
-        .order_by(models.HiringRequisition.id)
     )
     if requested_by is not None:
         q = q.where(models.HiringRequisition.requested_by == requested_by)
     if status:
         q = q.where(models.HiringRequisition.status.in_(status))
-    if cursor:
-        _key, last_id = decode_cursor(cursor)
-        q = q.where(models.HiringRequisition.id > last_id)
+    q = newest_first(q, models.HiringRequisition, cursor)
     q = refine_list_query(q, models.HiringRequisition)
     if offset:
         q = q.offset(offset)
@@ -15526,10 +15517,7 @@ def list_travel_requests(
         q = q.where(or_(*(col.ilike(pat, escape="\\") for col in (
             TR.request_no, TR.purpose, TR.destination, TR.travel_type,
             models.Employee.employee_code, employee_full_name_expr()))))
-    if cursor:
-        last_date, last_id = decode_keyset_cursor(cursor, datetime.date.fromisoformat)
-        q = q.where(tuple_(TR.from_date, TR.id) < tuple_(last_date, last_id))
-    q = q.order_by(TR.from_date.desc(), TR.id.desc())
+    q = newest_first(q, TR, cursor, then=((TR.from_date, True, datetime.date.fromisoformat),), id_desc=True)
     q = refine_list_query(q, TR)
     if offset:
         q = q.offset(offset)
@@ -15656,10 +15644,7 @@ def list_expense_claims(
         q = q.join(models.Employee, models.Employee.id == EC.employee_id).where(
             or_(*(col.ilike(pat, escape="\\") for col in (
                 EC.claim_no, EC.purpose, models.Employee.employee_code, employee_full_name_expr()))))
-    if cursor:
-        last_date, last_id = decode_keyset_cursor(cursor, datetime.date.fromisoformat)
-        q = q.where(tuple_(EC.claim_date, EC.id) < tuple_(last_date, last_id))
-    q = q.order_by(EC.claim_date.desc(), EC.id.desc())
+    q = newest_first(q, EC, cursor, then=((EC.claim_date, True, datetime.date.fromisoformat),), id_desc=True)
     q = refine_list_query(q, EC)
     if offset:
         q = q.offset(offset)
@@ -16144,15 +16129,12 @@ def list_skill_ratings(
         select(models.EmployeeSkillRating)
         .join(models.Employee, models.Employee.id == models.EmployeeSkillRating.employee_id)
         .where(models.Employee.company_id == company_id)
-        .order_by(models.EmployeeSkillRating.id)
     )
     if visible_ids is not None:  # L-30: self, reporting subtree, HR (None = all)
         q = q.where(models.EmployeeSkillRating.employee_id.in_(list(visible_ids) or [uuid.UUID(int=0)]))
     if employee_ids is not None:
         q = q.where(models.EmployeeSkillRating.employee_id.in_(list(employee_ids) or [uuid.UUID(int=0)]))
-    if cursor:
-        _key, last_id = decode_cursor(cursor)
-        q = q.where(models.EmployeeSkillRating.id > last_id)
+    q = newest_first(q, models.EmployeeSkillRating, cursor)
     if offset:
         q = q.offset(offset)
     if limit is not None:

@@ -152,7 +152,7 @@ def list_asset_inventory(
         )
     except crud.InvalidCursor as exc:
         raise _bad_cursor(exc) from exc
-    _set_next_cursor(response, assets, limit, lambda a: crud.encode_cursor(a.asset_tag, a.id))
+    _set_next_cursor(response, assets, limit, lambda a: crud.created_cursor(a, a.asset_tag))
     custom = form_config.load_custom_values(db, company.id, "asset", [a.id for a in assets])
     images = _load_images(db, [a.id for a in assets])
     return [_to_out(a, db, custom, images) for a in assets]
@@ -480,8 +480,8 @@ def list_asset_assignments(
         )
     except crud.InvalidCursor as exc:
         raise _bad_cursor(exc) from exc
-    _set_next_cursor(response, rows, limit, lambda a: crud.encode_cursor(
-        (a.returned_on if returned else a.assigned_on).isoformat(), a.id))
+    _set_next_cursor(response, rows, limit, lambda a: crud.encode_cursor(a.returned_on.isoformat(), a.id) if returned
+                     else crud.created_cursor(a, a.assigned_on))
     return [_assignment_out(a) for a in rows]
 
 
@@ -603,7 +603,7 @@ def list_asset_requests(
         )
     except crud.InvalidCursor as exc:
         raise _bad_cursor(exc) from exc
-    _set_next_cursor(response, rows, limit, lambda r: crud.encode_cursor("", r.id))
+    _set_next_cursor(response, rows, limit, crud.created_cursor)
     approver_ids = {r.approver_id for r in rows if r.approver_id}
     names = crud.employee_display_names_bulk(db, approver_ids)
     from .. import travel_expense as te

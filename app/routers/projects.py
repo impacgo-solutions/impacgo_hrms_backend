@@ -260,12 +260,12 @@ def _to_out(db: Session, p, batch: "_ProjectBatch | None" = None) -> schemas.Pro
     )
 
 
-def _set_next_cursor(response, rows, limit, sort_key) -> None:
+def _set_next_cursor(response, rows, limit, sort_key=None, cursor_of=None) -> None:
     """A full page -> X-Next-Cursor = encode_cursor(sort_key(last), last.id)
     (exposed to the browser client); otherwise no header = last page."""
     if isinstance(response, Response) and isinstance(limit, int) and rows and len(rows) == limit:
         last = rows[-1]
-        response.headers["X-Next-Cursor"] = crud.encode_cursor(str(sort_key(last)), last.id)
+        response.headers["X-Next-Cursor"] = cursor_of(last) if cursor_of else crud.encode_cursor(str(sort_key(last)), last.id)
         response.headers["Access-Control-Expose-Headers"] = "X-Next-Cursor"
 
 
@@ -301,7 +301,7 @@ def list_projects(
         )
     except crud.InvalidCursor as exc:
         raise HTTPException(status_code=400, detail="Invalid pagination cursor") from exc
-    _set_next_cursor(response, projects, limit, lambda p: p.name)
+    _set_next_cursor(response, projects, limit, cursor_of=lambda p: crud.created_cursor(p, p.name))
     batch = _ProjectBatch(db, projects)
     return [_to_out(db, p, batch) for p in projects]
 

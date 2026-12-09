@@ -172,7 +172,8 @@ class AttendanceQATests(_QABase):
             seen += [r.id for r in rows]
             if cursor is None:
                 break
-        self.assertEqual([i for i in seen if i in made], made)  # newest date first, no repeats
+        # Default order is newest CREATED first (the requests above were made newest date first, so last made = first listed).
+        self.assertEqual([i for i in seen if i in made], list(reversed(made)))
         self.assertEqual(len(seen), len(set(seen)))
         # Pending requests never appear in the history slice; they do in status=pending.
         hist = att_api.list_regularizations(status=None, limit=500, offset=0, db=self.db,
@@ -509,7 +510,8 @@ class WorkQATests(_QABase):
         tag = f"QAPG{uuid.uuid4().hex[:6]}"
         made = [crud.create_project(self.db, self.company_id, f"{tag} {n}", "active") for n in "cab"]
         paged = walk(proj_api.list_projects, 2, employee_id=None, q=tag.lower())
-        self.assertEqual([p.id for p in paged], [p.id for p in sorted(made, key=lambda p: p.name)])
+        # Default order is newest created first (made c, a, b -> b, a, c).
+        self.assertEqual([p.id for p in paged], [p.id for p in reversed(made)])
         self.assertEqual(walk(proj_api.list_projects, 2, employee_id=None, q="no-such-project-zz"), [])
         self.assertEqual(self.status(proj_api.list_projects, employee_id=None, limit=2, offset=0, cursor="garbage",
                                      db=self.db, current_user=self.owner), 400)

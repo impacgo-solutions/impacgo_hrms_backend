@@ -1,5 +1,5 @@
 import uuid
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy.orm import Session
@@ -31,13 +31,13 @@ _REVIEW_CYCLE_STATUS_DISPLAY = {
 }
 
 
-def _set_next_cursor(response, limit, rows, key_of) -> None:
+def _set_next_cursor(response, limit, rows, key_of=None, cursor_of=None) -> None:
     """Keyset paging (Perf Guide s2): a full page carries the next page's
     cursor in X-Next-Cursor; no header = last page. Body stays a plain list.
     `response` is None when a handler is called directly as a function."""
     if isinstance(response, Response) and limit is not None and rows and len(rows) == limit:
         last = rows[-1]
-        response.headers["X-Next-Cursor"] = crud.encode_cursor(key_of(last), last.id)
+        response.headers["X-Next-Cursor"] = cursor_of(last) if cursor_of else crud.encode_cursor(key_of(last), last.id)
         response.headers["Access-Control-Expose-Headers"] = "X-Next-Cursor"
 
 
@@ -80,8 +80,8 @@ def list_okrs(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
     cursor: str | None = None,
-    q: str | None = Query(default=None, max_length=200),
-    level: str | None = Query(default=None, max_length=20),
+    q: Annotated[str | None, Query(max_length=200)] = None,
+    level: Annotated[str | None, Query(max_length=20)] = None,
     owner_employee_id: uuid.UUID | None = None,
     status: Literal["not_started", "in_progress", "completed"] | None = None,
     response: Response = None,
@@ -94,7 +94,7 @@ def list_okrs(
         )
     except crud.InvalidCursor as exc:
         raise HTTPException(status_code=400, detail="Invalid pagination cursor") from exc
-    _set_next_cursor(response, limit, okrs, lambda o: "")
+    _set_next_cursor(response, limit, okrs, cursor_of=crud.created_cursor)
     custom = form_config.load_custom_values(db, company.id, "goal", [o.id for o in okrs])
     return [_okr_out(o, db, custom) for o in okrs]
 
@@ -237,7 +237,7 @@ def list_skill_ratings(
         )
     except crud.InvalidCursor as exc:
         raise HTTPException(status_code=400, detail="Invalid pagination cursor") from exc
-    _set_next_cursor(response, limit, rows, lambda r: "")
+    _set_next_cursor(response, limit, rows, cursor_of=crud.created_cursor)
     return rows
 
 

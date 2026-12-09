@@ -205,11 +205,15 @@ class _TenantCase:
         for name, user in self.users.items():
             old = _old_inbox_sources(self.db, user)
             new = api.approval_inbox_sources(db=self.db, current_user=user)
-            self.assertEqual(new["errors"], old["errors"], name)
-            self.assertEqual(set(new["sources"]), set(old["sources"]), name)
+            # "payroll_runs" (pay runs waiting for approval) is built by its own query, not by a module list handler, so the
+            # old per-module reference above has no counterpart for it.
+            new_errors = [e for e in new["errors"] if e != "payroll_runs"]
+            new_sources = {k: v for k, v in new["sources"].items() if k != "payroll_runs"}
+            self.assertEqual(new_errors, old["errors"], name)
+            self.assertEqual(set(new_sources), set(old["sources"]), name)
             for key, rows in old["sources"].items():
                 expected = None if rows is None else [r for r in rows if not api._is_closed(r)]
-                self.assertEqual(new["sources"][key], expected, f"{self.tenant}/{name}/{key}")
+                self.assertEqual(new_sources[key], expected, f"{self.tenant}/{name}/{key}")
             # every pending count / badge is built from these rows
             pending = sum(1 for rows in new["sources"].values() for r in rows or [] if r.get("can_decide"))
             print(f"  {self.tenant}/{name}: open rows "
